@@ -652,6 +652,19 @@ export class BootServiceCommandError extends Schema.TaggedError<BootServiceComma
   }
 }
 
+export class BootServiceSelfRestartUnsupportedError extends Schema.TaggedError<BootServiceSelfRestartUnsupportedError>()(
+  "BootServiceSelfRestartUnsupportedError",
+  { operation: Schema.Literals(["restart", "install"]), baseDir: Schema.String },
+) {
+  override get message(): string {
+    return `Cannot ${this.operation} the macOS background service from inside itself: stopping it would terminate this command before it can start the service again. Run \`t3 service ${this.operation} ${formatBootServiceBaseDirOption(this.baseDir)}\` from an external terminal on this Mac, or use the app's server update flow to update the running server.`;
+  }
+
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+}
+
 export class BootServiceInstallError extends Schema.TaggedError<BootServiceInstallError>()(
   "BootServiceInstallError",
   { cause: Schema.Defect() },
@@ -766,6 +779,7 @@ export type BootServiceError =
   | BootServiceOtherBaseDirError
   | BootServiceCommandError
   | BootServiceInstallError
+  | BootServiceSelfRestartUnsupportedError
   | BootServicePrerequisiteError
   | BootServiceUpdatePendingError
   | BootServiceDowngradeRefusedError;
@@ -840,9 +854,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   // Root under sudo must not reach or start a separate root service.
   const rootUnderSudo =
     uid === 0 && (yield* Config.String("SUDO_USER").pipe(Config.withDefault(""))) !== "";
-  const runningInsideService = [BOOT_SERVICE_UNIT_FILE, BOOT_SERVICE_TASK_FILE].includes(
-    yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")),
-  );
+  const runningInsideService = [
+    BOOT_SERVICE_UNIT_FILE,
+    BOOT_SERVICE_TASK_FILE,
+    BOOT_SERVICE_PLIST_FILE,
+  ].includes(yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")));
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -1301,6 +1317,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
     });
     yield* refuseOtherBaseDir;
+    if (options?.start !== false && runningInsideService && manager.kind === "launchd") {
+      return yield* new BootServiceSelfRestartUnsupportedError({
+        operation: "install",
+        baseDir: input.baseDir,
+      });
+    }
     yield* fs
       .makeDirectory(input.logsDir, { recursive: true })
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1523,6 +1545,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const installedBaseDir = bootServiceBaseDirOf(unit.value);
     if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
       return "skipped" as const;
+    }
+    if (runningInsideService && manager.kind === "launchd") {
+      return yield* new BootServiceSelfRestartUnsupportedError({
+        operation: "restart",
+        baseDir: input.baseDir,
+      });
     }
     // Writes no state, and the launcher lets an update transition in flight
     // finish before the queued stop tears it down.

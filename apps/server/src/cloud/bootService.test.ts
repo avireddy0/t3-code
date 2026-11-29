@@ -427,7 +427,11 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 ...(insideService
                   ? {
                       T3_BOOT_SERVICE_UNIT:
-                        platform === "win32" ? "t3code-task.xml" : "t3code.service",
+                        platform === "win32"
+                          ? "t3code-task.xml"
+                          : platform === "darwin"
+                            ? "com.t3tools.t3code.service.plist"
+                            : "t3code.service",
                     }
                   : {}),
                 ...(underSudo ? { SUDO_USER: "julius" } : {}),
@@ -1212,32 +1216,35 @@ process.disconnect();
     }),
   );
 
-  it.effect("install with start=false refuses while a remote update is pending", () =>
-    Effect.gen(function* () {
-      const { service, fs, statePath } = yield* makeHarness();
-      yield* service.install();
-      const pendingState = JSON.stringify({
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.2.3",
-        update: {
-          id: "u",
-          fromVersion: "1.2.3",
-          targetVersion: "1.2.4",
-          dbPath: "/tmp/state.sqlite",
-          status: "pending",
-        },
-      });
-      yield* fs.writeFileString(statePath, pendingState);
+  it.effect.each(["linux", "darwin"] as const)(
+    "install with start=false refuses while a remote update is pending on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, fs, statePath, makeService } = yield* makeHarness(platform);
+        const inside = yield* makeService(undefined, "1.2.3", undefined, true);
+        yield* service.install();
+        const pendingState = JSON.stringify({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.2.3",
+          update: {
+            id: "u",
+            fromVersion: "1.2.3",
+            targetVersion: "1.2.4",
+            dbPath: "/tmp/state.sqlite",
+            status: "pending",
+          },
+        });
+        yield* fs.writeFileString(statePath, pendingState);
 
-      const error = yield* service.install({ start: false }).pipe(Effect.flip);
-      expect(error._tag).toBe("BootServiceUpdatePendingError");
-      expect(yield* fs.readFileString(statePath)).toBe(pendingState);
-      yield* fs.remove((yield* service.status).unitPath);
-      expect((yield* service.install({ start: false }).pipe(Effect.flip))._tag).toBe(
-        "BootServiceUpdatePendingError",
-      );
-      expect(yield* fs.readFileString(statePath)).toBe(pendingState);
-    }),
+        const error = yield* inside.install({ start: false }).pipe(Effect.flip);
+        expect(error._tag).toBe("BootServiceUpdatePendingError");
+        expect(yield* fs.readFileString(statePath)).toBe(pendingState);
+        yield* fs.remove((yield* service.status).unitPath);
+        expect((yield* inside.install({ start: false }).pipe(Effect.flip))._tag).toBe(
+          "BootServiceUpdatePendingError",
+        );
+        expect(yield* fs.readFileString(statePath)).toBe(pendingState);
+      }),
   );
 
   it.effect("pauses only this home's running service for maintenance, even when it fails", () =>
@@ -1540,6 +1547,60 @@ process.disconnect();
         ]);
       }
     }),
+  );
+
+  it.effect.each(["restart", "install"] as const)(
+    "refuses an in-service macOS %s before changing files or stopping the service",
+    (operation) =>
+      Effect.gen(function* () {
+        const { fs, home, commands, control, makeService, markersAtStop } =
+          yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const baseDir = path.join(home, "T3's custom home");
+        const service = yield* makeService(undefined, "1.2.3", baseDir);
+        const statePath = path.join(baseDir, "runtime", "service-state.json");
+        const plan = yield* service.install();
+        const state = yield* fs.readFileString(statePath);
+        const unit = yield* fs.readFileString(plan.unitPath);
+        const relayMarker = `${plan.baseDir}/runtime/${DESKTOP_UPDATE_RESTART_MARKER_FILE}`;
+        const pendingMarker = `${plan.baseDir}/runtime/${SERVICE_RESTART_PENDING_FILE}`;
+        yield* fs.writeFileString(relayMarker, "existing restart intent");
+        yield* fs.writeFileString(pendingMarker, "1.2.4\n");
+        const inside = yield* makeService(undefined, "1.2.4", baseDir, true);
+        commands.length = 0;
+
+        const error = yield* operation === "restart"
+          ? inside.restart.pipe(Effect.flip)
+          : inside.install({ start: true }).pipe(Effect.flip);
+
+        expect(error).toMatchObject({ _tag: "BootServiceSelfRestartUnsupportedError" });
+        expect(error.message).toContain(
+          `t3 service ${operation} --base-dir '${path.join(home, "T3'\"'\"'s custom home")}'`,
+        );
+        expect(error.message).toContain("external terminal");
+        if (error._tag !== "BootServiceSelfRestartUnsupportedError") return yield* error;
+        expect(error[CliError.userMessage]).toBe(error.message);
+        expect(commands).toEqual([]);
+        expect(markersAtStop).toEqual([]);
+        expect(control.active).toBe(true);
+        expect(yield* fs.readFileString(statePath)).toBe(state);
+        expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
+        expect(yield* fs.readFileString(relayMarker)).toBe("existing restart intent");
+        expect(yield* fs.readFileString(pendingMarker)).toBe("1.2.4\n");
+
+        yield* fs.remove(relayMarker);
+        yield* inside.install({ start: false });
+        expect(control.active).toBe(true);
+        expect(markersAtStop).toEqual([]);
+        expect(commands.filter((command) => command.startsWith("launchctl "))).toEqual([]);
+        expect(yield* fs.exists(relayMarker)).toBe(false);
+        expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe("1.2.4");
+        const older = yield* makeService(undefined, "1.2.3", baseDir, true);
+        expect((yield* older.install({ start: false }).pipe(Effect.flip))._tag).toBe(
+          "BootServiceDowngradeRefusedError",
+        );
+        expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe("1.2.4");
+      }),
   );
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
