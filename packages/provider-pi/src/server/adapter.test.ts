@@ -557,6 +557,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   launchArgs = "",
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
+  toolDiscovery: "auto" | "on-demand" = "auto",
 ) {
   const spawner =
     forkFake === undefined
@@ -572,7 +573,7 @@ const makeAdapter = Effect.fnUntraced(function* (
       displayName: undefined,
       enabled: true,
       environment: [],
-      config: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
+      config: { enabled: true, binaryPath: "pi", launchArgs, toolDiscovery, customModels: [] },
     }).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Environment, {}),
@@ -584,7 +585,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   }
   return yield* makePiAdapterV2({
     instanceId: PI_INSTANCE_ID,
-    settings: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
+    settings: { enabled: true, binaryPath: "pi", launchArgs, toolDiscovery, customModels: [] },
     environment: {},
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 });
@@ -597,8 +598,9 @@ const openRuntime = Effect.fnUntraced(function* (
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
   initialNativeThreadId?: string,
+  toolDiscovery: "auto" | "on-demand" = "auto",
 ) {
-  const adapter = yield* makeAdapter(fake, "", forkFake, continuationRequests);
+  const adapter = yield* makeAdapter(fake, "", forkFake, continuationRequests, toolDiscovery);
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId,
@@ -2272,6 +2274,7 @@ describe("PiAdapterV2", () => {
       assert.equal(spawn.env.T3_MCP_BEARER_TOKEN, "secret-pi-token");
       assert.equal(spawn.env.T3_PI_RUNTIME_MODE, "full-access");
       assert.equal(spawn.env.T3CODE_THREAD_ID, THREAD_ID);
+      assert.equal(spawn.env.T3_PI_TOOL_DISCOVERY, "auto");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -2516,7 +2519,16 @@ describe("PiAdapterV2", () => {
       const fake = yield* makeFakePi;
       const forkFake = yield* makeFakePi;
       const forkFile = "/fake/forked-into-worktree.jsonl";
-      const { runtime } = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, forkFake);
+      const { runtime } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        forkFake,
+        undefined,
+        undefined,
+        "on-demand",
+      );
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
@@ -2548,6 +2560,8 @@ describe("PiAdapterV2", () => {
       fake.queueState({ sessionFile: FAKE_SESSION_FILE });
       fake.queueState({ sessionFile: forkFile });
       const resumed = yield* runtime.resumeThread({ providerThread: otherCwd });
+      assert.equal(fake.lastSpawn().env.T3_PI_TOOL_DISCOVERY, "on-demand");
+      assert.isUndefined(forkFake.lastSpawn().env.T3_PI_TOOL_DISCOVERY);
       const args = forkFake.lastSpawn().args;
       assert.equal(args[args.indexOf("--fork") + 1], otherCwd.nativeThreadRef?.nativeId);
       assert.equal(lastSwitch(), forkFile);

@@ -58,6 +58,8 @@ export async function loadMcpBridge(
     readonly result?: unknown;
     readonly toolSearchAvailable?: boolean;
     readonly toolSearchDisabled?: boolean;
+    readonly toolSearchPath?: string;
+    readonly toolDiscovery?: "auto" | "on-demand";
     // Pi activates direct and model-only tools when they are registered.
     readonly activatesOnRegistration?: boolean;
     readonly allowsTool?: (name: string) => boolean;
@@ -107,6 +109,7 @@ export async function loadMcpBridge(
         T3_MCP_BEARER_TOKEN: "fixture-token",
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
+        T3_PI_TOOL_DISCOVERY: options.toolDiscovery,
       },
     },
     AbortSignal,
@@ -166,7 +169,12 @@ export async function loadMcpBridge(
         ...(options.toolSearchAvailable &&
         !options.toolSearchDisabled &&
         (options.allowsTool?.("tool_search") ?? true)
-          ? [{ name: "tool_search", sourceInfo: { path: "builtin:tool-search" } }]
+          ? [
+              {
+                name: "tool_search",
+                sourceInfo: { path: options.toolSearchPath ?? "builtin:tool-search" },
+              },
+            ]
           : []),
       ],
       ...(options.modern

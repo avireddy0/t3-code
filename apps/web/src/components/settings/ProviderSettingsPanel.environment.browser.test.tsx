@@ -250,6 +250,44 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("saves and clears Pi discovery on its own instance while preserving config", async () => {
+    await setup();
+    const driver = ProviderDriverKind.make("pi");
+    const config = { launchArgs: "--offline", forkOwned: 1 };
+    const stored = (config: Record<string, unknown>) => ({
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [customId]: { driver, enabled: true, displayName: "Local Pi", config } },
+    });
+    state.settings = stored(config);
+    await using screen = await render(panel({ targetInstanceId: customId }));
+    const select = page.getByRole("combobox", { name: "Tool discovery" });
+    await expect.element(select).toHaveTextContent("Automatic");
+    await userEvent.click(select);
+    await userEvent.click(page.getByRole("option", { name: "On demand", exact: true }));
+    const saved = { ...config, toolDiscovery: "on-demand" };
+    expect(state.mutateProviderInstance).toHaveBeenLastCalledWith(
+      {
+        operation: "upsert",
+        instanceId: customId,
+        instance: { driver, enabled: true, displayName: "Local Pi", config: saved },
+      },
+      {},
+    );
+    state.settings = stored(saved);
+    await screen.rerender(panel({ targetInstanceId: customId }));
+    await expect.element(select).toHaveTextContent("On demand");
+    await userEvent.click(select);
+    await userEvent.click(page.getByRole("option", { name: "Automatic", exact: true }));
+    expect(state.mutateProviderInstance).toHaveBeenLastCalledWith(
+      {
+        operation: "upsert",
+        instanceId: customId,
+        instance: { driver, enabled: true, displayName: "Local Pi", config },
+      },
+      {},
+    );
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);

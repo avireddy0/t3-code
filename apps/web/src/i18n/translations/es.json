@@ -13159,5 +13159,8 @@
   "236911500e5aff7c": "Los agentes esperan una y otra vez mientras el sistema libera memoria.",
   "81aafe06d7fede9a": "Donde T3 Code guarda sus datos y worktrees",
   "9429f8ff8866edac": "CPU",
-  "79a21371b8db96da": "El trabajo espera una CPU libre o el disco, así que los agentes van lentos."
+  "79a21371b8db96da": "El trabajo espera una CPU libre o el disco, así que los agentes van lentos.",
+  "04b1fb6ee8ce0faa": "Tool discovery",
+  "62f5e7ee854a185e": "On demand",
+  "4b59606f06686a6e": "On demand loads optional T3 tools when searched. If Pi’s built-in tool search is unavailable, tools load upfront."
 }

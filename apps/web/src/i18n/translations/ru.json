@@ -13163,5 +13163,8 @@
   "236911500e5aff7c": "Агенты постоянно ждут, пока система освобождает память.",
   "81aafe06d7fede9a": "Там, где T3 Code хранит данные и рабочие деревья",
   "9429f8ff8866edac": "Процессор",
-  "79a21371b8db96da": "Работа ждёт свободного процессора или диска, поэтому агенты работают медленно."
+  "79a21371b8db96da": "Работа ждёт свободного процессора или диска, поэтому агенты работают медленно.",
+  "04b1fb6ee8ce0faa": "Tool discovery",
+  "62f5e7ee854a185e": "On demand",
+  "4b59606f06686a6e": "On demand loads optional T3 tools when searched. If Pi’s built-in tool search is unavailable, tools load upfront."
 }

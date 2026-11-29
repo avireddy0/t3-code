@@ -8,6 +8,8 @@ import {
   T3_PI_MCP_EXTENSION_PATH_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { PiSettings } from "../settings.ts";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as NodePath from "effect/Path";
@@ -19,6 +21,8 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
+
+const decodePiSettings = Schema.decodeSync(PiSettings);
 
 const threadId = ThreadId.make("thread-pi-t3-mcp");
 
@@ -33,6 +37,26 @@ const mcpSession = {
 };
 
 describe("pi T3 MCP injection", () => {
+  it.each([undefined, "auto", "on-demand"] as const)(
+    "scopes discovery policy %s to this launch",
+    (toolDiscovery) => {
+      const environment = { T3_PI_TOOL_DISCOVERY: "on-demand" };
+      const input = {
+        launchArgs: [],
+        environment,
+        mcpSession,
+        extensionPath: "/fixture/bridge.ts",
+        ...(toolDiscovery === undefined ? {} : { toolDiscovery }),
+      };
+      expect(buildPiRpcLaunch(input).env.T3_PI_TOOL_DISCOVERY).toBe(
+        decodePiSettings(toolDiscovery === undefined ? {} : { toolDiscovery }).toolDiscovery,
+      );
+      expect(
+        buildPiRpcLaunch({ ...input, disableExtensions: true }).env.T3_PI_TOOL_DISCOVERY,
+      ).toBeUndefined();
+      expect(environment.T3_PI_TOOL_DISCOVERY).toBe("on-demand");
+    },
+  );
   it("always adds the permission bridge and configures MCP when available", () => {
     const resolvedArgs = resolvePiLaunchArgs(
       "--extension=/home/user/.pi/agent/extensions/demo.ts --session-dir=/tmp/pi-sessions --provider=anthropic --model=claude-sonnet --tools='' --name=-review --extension-flag=kept",

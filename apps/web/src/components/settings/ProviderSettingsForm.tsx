@@ -103,6 +103,14 @@ function fieldAcceptsString(
 // Field text authored in contracts and the provider and source-control packages, which the server
 // also imports. Keyed by that English; text not listed here shows as authored.
 const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
+  ["Tool discovery", msg("Tool discovery")],
+  ["On demand", msg("On demand", { $context: "option, load tools when searched" })],
+  [
+    "On demand loads optional T3 tools when searched. If Pi’s built-in tool search is unavailable, tools load upfront.",
+    msg(
+      "On demand loads optional T3 tools when searched. If Pi’s built-in tool search is unavailable, tools load upfront.",
+    ),
+  ],
   ["Binary path", msg("Binary path")],
   ["CODEX_HOME path", msg("CODEX_HOME path")],
   ["Shadow home path", msg("Shadow home path")],
