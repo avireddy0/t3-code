@@ -7,8 +7,8 @@ const { syncUpstream } = require("./upstream-sync.cjs");
 
 const upstreamSha = "a".repeat(40);
 const previousSha = "b".repeat(40);
-const repository = "Envision-Construction/envision-code";
-const fork = { owner: "Envision-Construction", repo: "envision-code" };
+const repository = "avireddy0/t3-code";
+const fork = { owner: "avireddy0", repo: "t3-code" };
 const failure = (status) => Object.assign(new Error(`GitHub ${status}`), { status });
 
 function fixture({ ahead = 3, branch = null, pulls = [], updateError, branchError } = {}) {
@@ -40,7 +40,7 @@ function fixture({ ahead = 3, branch = null, pulls = [], updateError, branchErro
         compareCommitsWithBasehead: record("compare", (args) => {
           assert.deepEqual(args, {
             ...fork,
-            basehead: `Envision-Construction:main...pingdotgg:${upstreamSha}`,
+            basehead: `avireddy0:main...pingdotgg:${upstreamSha}`,
             per_page: 1,
           });
           return { ahead_by: ahead };
@@ -52,7 +52,7 @@ function fixture({ ahead = 3, branch = null, pulls = [], updateError, branchErro
             ...fork,
             state: "open",
             base: "main",
-            head: "Envision-Construction:sync/upstream",
+            head: "avireddy0:sync/upstream",
             per_page: 100,
           });
           return pulls;
@@ -190,7 +190,7 @@ test("workflow is pinned, fork-scoped, serialized and limited to review PR updat
   assert.match(workflow, /schedule:\n\s+- cron:/);
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /cancel-in-progress: false/);
-  assert.match(workflow, /github\.repository == 'Envision-Construction\/envision-code'/);
+  assert.match(workflow, /github\.repository == 'avireddy0\/t3-code'/);
   assert.match(workflow, /github\.ref == 'refs\/heads\/main'/);
   assert.match(workflow, /persist-credentials: false/);
   assert.match(workflow, /ref: main/);

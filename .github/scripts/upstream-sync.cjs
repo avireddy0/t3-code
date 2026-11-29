@@ -1,4 +1,4 @@
-const FORK = { owner: "Envision-Construction", repo: "envision-code" };
+const FORK = { owner: "avireddy0", repo: "t3-code" };
 const UPSTREAM = { owner: "pingdotgg", repo: "t3code" };
 const BASE = "main";
 const BRANCH = "sync/upstream";
@@ -13,7 +13,7 @@ function commitSha(reference) {
 
 async function syncUpstream({ github, repository }) {
   if (repository !== `${FORK.owner}/${FORK.repo}`) {
-    throw new Error("Upstream sync is restricted to the Envision Code repository");
+    throw new Error("Upstream sync is restricted to the T3 Code repository");
   }
   const upstreamSha = commitSha(
     await github.rest.git.getRef({ ...UPSTREAM, ref: `heads/${BASE}` }),
@@ -57,7 +57,7 @@ async function syncUpstream({ github, repository }) {
 
   const title = `chore: sync upstream ${upstreamSha.slice(0, 12)}`;
   const body = [
-    `Review upstream [pingdotgg/t3code@${upstreamSha}](https://github.com/pingdotgg/t3code/commit/${upstreamSha}) for Envision Code.`,
+    `Review upstream [pingdotgg/t3code@${upstreamSha}](https://github.com/pingdotgg/t3code/commit/${upstreamSha}) for T3 Code.`,
     "",
     "This PR updates source only. Review the diff, approve and run the required checks, then merge with a merge commit to preserve upstream ancestry.",
     "Keep sync/upstream as an upstream-only branch; resolve conflicts on a separate integration branch. Installation and runtime acceptance are separate steps.",

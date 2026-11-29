@@ -8,12 +8,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: envision-code-upstream-sync
+  group: t3-code-upstream-sync
   cancel-in-progress: false
 
 jobs:
   upstream-sync:
-    if: github.repository == 'Envision-Construction/envision-code' && github.ref == 'refs/heads/main'
+    if: github.repository == 'avireddy0/t3-code' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -23,7 +23,7 @@ jobs:
       - name: Read the reviewed fork workflow helper
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          repository: Envision-Construction/envision-code
+          repository: avireddy0/t3-code
           ref: main
           persist-credentials: false
           sparse-checkout: .github/scripts
