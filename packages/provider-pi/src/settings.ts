@@ -29,13 +29,29 @@ export const PiSettings = makeProviderSettingsSchema(
         providerSettingsForm: { clearWhenEmpty: "omit" },
       }),
     ),
+    toolDiscovery: Schema.Literals(["auto", "on-demand"]).pipe(
+      Schema.withDecodingDefault(Effect.succeed("auto")),
+      Schema.annotateKey({
+        title: "Tool discovery",
+        description:
+          "On demand loads optional T3 tools when searched. If Pi’s built-in tool search is unavailable, tools load upfront.",
+        providerSettingsForm: {
+          control: "select",
+          clearWhenEmpty: "omit",
+          options: [
+            { value: "auto", label: "Automatic" },
+            { value: "on-demand", label: "On demand" },
+          ],
+        },
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath", "launchArgs"],
+    order: ["binaryPath", "launchArgs", "toolDiscovery"],
   },
 );
 export type PiSettings = typeof PiSettings.Type;

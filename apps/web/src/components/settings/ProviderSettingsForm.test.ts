@@ -16,6 +16,32 @@ import {
 } from "./ProviderSettingsForm";
 
 describe("ProviderSettingsForm helpers", () => {
+  it("derives Pi discovery choices and preserves unrelated config when setting or clearing", () => {
+    const pi = providerClients.get(ProviderDriverKind.make("pi"))!;
+    const field = deriveProviderSettingsFields(pi).find((field) => field.key === "toolDiscovery")!;
+    expect(field).toMatchObject({
+      control: "select",
+      options: [
+        { value: "auto", label: "Automatic" },
+        { value: "on-demand", label: "On demand" },
+      ],
+    });
+    const configured = nextProviderConfigWithFieldValue(
+      { launchArgs: "--offline", forkOwned: 1 },
+      field,
+      "on-demand",
+    );
+    expect(configured).toEqual({
+      launchArgs: "--offline",
+      forkOwned: 1,
+      toolDiscovery: "on-demand",
+    });
+    expect(nextProviderConfigWithFieldValue(configured, field, "")).toEqual({
+      launchArgs: "--offline",
+      forkOwned: 1,
+    });
+  });
+
   it("keeps every masked field as a stored secret and offers a reference only where typed so", () => {
     const settingsSchema = makeProviderSettingsSchema({
       token: TrimmedString.pipe(

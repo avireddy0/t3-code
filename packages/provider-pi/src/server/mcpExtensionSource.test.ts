@@ -224,6 +224,56 @@ describe("Pi MCP tool exposure", () => {
     ui: { notify: () => undefined },
   };
 
+  it.each([undefined, "auto", "on-demand"] as const)(
+    "uses completion discovery policy %s",
+    async (toolDiscovery) => {
+      const bridge = await loadMcpBridge({
+        modern: true,
+        toolSearchAvailable: true,
+        activatesOnRegistration: true,
+        ...(toolDiscovery === undefined ? {} : { toolDiscovery }),
+        allowsTool: (name) => name !== "mcp__t3-code__delegate_task",
+      });
+      const ctx = { ...discoveryContext, model: { api: "openai-completions" } };
+      const event = { systemPrompt: "" };
+      await bridge.handlers.get("session_start")!(event, ctx);
+      const optional = "mcp__t3-code__preview_snapshot";
+      assert.equal(bridge.declaredTools().includes(optional), toolDiscovery !== "on-demand");
+      assert.include(bridge.getActiveTools(), "tool_search");
+      assert.notInclude(bridge.getActiveTools(), "mcp__t3-code__delegate_task");
+      // Simulate Pi loading a search match; this fixture does not run the SDK search lifecycle.
+      bridge.restoreActiveTools([...bridge.getActiveTools(), optional]);
+      for (const hook of ["before_agent_start", "session_tree", "model_select"]) {
+        await bridge.handlers.get(hook)!(event, ctx);
+        assert.include(bridge.declaredTools(), optional);
+        assert.notInclude(bridge.getActiveTools(), "mcp__t3-code__delegate_task");
+        if (toolDiscovery === "on-demand")
+          assert.include(bridge.getActiveTools(), "mcp__t3_code__preview_snapshot");
+      }
+      const result = await bridge.callModelTool(optional, {});
+      assert.equal(result.content[0]?.text, "browser snapshot");
+    },
+  );
+
+  it.each(["missing", "disabled", "replaced"])(
+    "loads completion schemas upfront with %s search despite opt-in",
+    async (search) => {
+      const bridge = await loadMcpBridge({
+        modern: true,
+        toolDiscovery: "on-demand",
+        activatesOnRegistration: true,
+        toolSearchAvailable: search !== "missing",
+        toolSearchDisabled: search === "disabled",
+        toolSearchPath: search === "replaced" ? "/user/search.ts" : "builtin:tool-search",
+      });
+      await bridge.handlers.get("session_start")!(
+        { systemPrompt: "" },
+        { ...discoveryContext, model: { api: "openai-completions" } },
+      );
+      assert.include(bridge.declaredTools(), "mcp__t3-code__preview_snapshot");
+    },
+  );
+
   it("keeps orchestration direct and optional bridge tools discoverable on modern Pi", async () => {
     const bridge = await loadMcpBridge({
       modern: true,
