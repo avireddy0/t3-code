@@ -394,6 +394,7 @@ interface ActivePiTurn {
   activeProviderRetry: PiProviderRetryState | null;
   failure: ReturnType<typeof makeProviderFailure> | null;
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
+  outputTruncated: boolean;
   /** Steers Pi queued in send order; it reads them at a step boundary, after running tools return. */
   readonly unreadSteers: Array<MessageId>;
   stopTreeRefs?: PiTurnTreeRefs | null;
@@ -2125,7 +2126,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
-        const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
+        const failure = interrupted
+          ? null
+          : (turn.rejectedPromptFailure ??
+            turn.failure ??
+            (turn.outputTruncated
+              ? makeProviderFailure({
+                  message: "Pi reached its output limit; the response is incomplete.",
+                  class: "provider_error",
+                })
+              : null));
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2424,7 +2434,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (reportedProvider && reportedModelId) {
               turn.reportedModel = `${reportedProvider}/${reportedModelId}`;
             }
-            if (recordString(message, "stopReason") === "error" && turn.failure === null) {
+            const stopReason = recordString(message, "stopReason");
+            if (stopReason === "length") turn.outputTruncated = true;
+            else if (stopReason === "stop" || stopReason === "toolUse")
+              turn.outputTruncated = false;
+            if (stopReason === "error" && turn.failure === null) {
               turn.failure = makeProviderFailure({
                 message: recordString(message, "errorMessage") ?? "Pi reported a model error.",
                 class: "provider_error",
@@ -3595,6 +3609,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               activeProviderRetry: null,
               failure: null,
               rejectedPromptFailure: null,
+              outputTruncated: false,
               unreadSteers: [],
             };
             // Lock only install/send/start events; correlated setup must leave the pump free for dialogs.

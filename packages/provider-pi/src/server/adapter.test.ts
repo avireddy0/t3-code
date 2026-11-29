@@ -6817,6 +6817,156 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each([
+    { scenario: "empty output", text: "", recoveredRetry: false },
+    { scenario: "partial output", text: "Partial answer", recoveredRetry: false },
+    { scenario: "a recovered request retry", text: "", recoveredRetry: true },
+  ])("reports terminal length truncation after $scenario", ({ text, recoveredRetry }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      if (recoveredRetry) {
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", stopReason: "error", errorMessage: "Network failure" },
+        });
+        yield* fake.emit({
+          type: "auto_retry_start",
+          attempt: 1,
+          maxAttempts: 5,
+          delayMs: 3_000,
+          errorMessage: "Network failure",
+        });
+      }
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      if (text !== "")
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text },
+        });
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: text === "" ? [] : [{ type: "text", text }],
+          stopReason: "length",
+          rawStopReason: "length",
+        },
+      });
+      // Pi also reports retry success for a request that ends at its output limit.
+      if (recoveredRetry) yield* fake.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+      yield* fake.emit({ type: "agent_settled" });
+
+      const texts: Array<string> = [];
+      const failures: Array<string> = [];
+      const statuses: Array<string> = [];
+      const terminal = yield* takeEvent((event) => {
+        if (event.type === "message.updated") texts.push(event.message.text);
+        if (event.type === "provider_turn.updated") statuses.push(event.providerTurn.status);
+        if (
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "error" &&
+          event.turnItem.status === "failed"
+        )
+          failures.push(event.turnItem.failure.message);
+        return event.type === "turn.terminal";
+      });
+      assert.deepEqual(texts, text === "" ? [] : [text]);
+      assert.strictEqual(statuses.at(-1), "failed");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "failed");
+      if (terminal.type === "turn.terminal" && terminal.status === "failed") {
+        assert.strictEqual(terminal.failure.class, "provider_error");
+        assert.match(terminal.failure.message, /output limit.*incomplete/i);
+        assert.deepEqual(failures, [terminal.failure.message]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["stop", "toolUse"] as const)(
+    "clears length truncation after a successful %s continuation",
+    (stopReason) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason: "length" },
+        });
+        yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+
+        const errors: Array<unknown> = [];
+        const terminal = yield* takeEvent((event) => {
+          if (event.type === "turn_item.updated" && event.turnItem.type === "error")
+            errors.push(event.turnItem.failure);
+          return event.type === "turn.terminal";
+        });
+        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+        assert.deepEqual(errors, []);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["earlier provider error", "later provider error", "interruption"] as const)(
+    "preserves %s precedence over length truncation",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        const providerError = {
+          type: "message_end",
+          message: { role: "assistant", stopReason: "error", errorMessage: "Provider failed" },
+        };
+        if (scenario === "earlier provider error") yield* fake.emit(providerError);
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason: "length" },
+        });
+        if (scenario === "later provider error") yield* fake.emit(providerError);
+        yield* fake.emit({ type: "agent_settled", aborted: scenario === "interruption" });
+
+        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isTrue(terminal.type === "turn.terminal");
+        if (terminal.type === "turn.terminal") {
+          assert.strictEqual(
+            terminal.status,
+            scenario === "interruption" ? "interrupted" : "failed",
+          );
+          assert.strictEqual(
+            terminal.failure?.message ?? null,
+            scenario === "interruption" ? null : "Provider failed",
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   // Streamed text is published on a real timer, so this runs on the live clock.
   it.live("shows only the new reasoning when Pi starts a streaming block again", () =>
     Effect.gen(function* () {
