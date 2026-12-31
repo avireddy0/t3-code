@@ -1,9 +1,12 @@
 import {
   CommandId,
   type EnvironmentId,
+  HostPressureLevel,
+  type HostResourcesSnapshot,
   NodeId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
@@ -28,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tool from "effect/ai/Tool";
@@ -49,9 +53,12 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import { selectDelegationEnvironment } from "./selectDelegationEnvironment.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
@@ -82,6 +89,69 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   failureMode: "return",
 });
 
+/** `t3_environment_read` there, narrowed to the fields load balancing needs. */
+const RemoteEnvironmentReadTool = Tool.make("t3_environment_read", {
+  parameters: Schema.Struct({ environmentId: OrchestratorMcpEnvironmentTarget }),
+  success: Schema.Struct({
+    environmentId: Schema.String,
+    machine: Schema.optionalKey(
+      Schema.Struct({
+        pressure: Schema.Struct({
+          memory: HostPressureLevel,
+          cpu: HostPressureLevel,
+          io: HostPressureLevel,
+          disk: HostPressureLevel,
+        }),
+        cpuCount: Schema.Number,
+        cpuUsedPercent: Schema.NullOr(Schema.Number),
+        memoryAvailableGb: Schema.Number,
+        memoryTotalGb: Schema.Number,
+        diskFreeGb: Schema.NullOr(Schema.Number),
+      }),
+    ),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+});
+
+const GB = 1e9;
+
+const toHostResourcesSnapshot = (
+  machine:
+    | {
+        readonly pressure: {
+          readonly memory: typeof HostPressureLevel.Type;
+          readonly cpu: typeof HostPressureLevel.Type;
+          readonly io: typeof HostPressureLevel.Type;
+          readonly disk: typeof HostPressureLevel.Type;
+        };
+        readonly cpuCount: number;
+        readonly cpuUsedPercent: number | null;
+        readonly memoryAvailableGb: number;
+        readonly memoryTotalGb: number;
+        readonly diskFreeGb: number | null;
+      }
+    | undefined,
+  sampledAt: number,
+): HostResourcesSnapshot | null =>
+  machine === undefined
+    ? null
+    : {
+        sampledAt,
+        cpuCount: machine.cpuCount,
+        cpuUtilization: machine.cpuUsedPercent === null ? null : machine.cpuUsedPercent / 100,
+        availableMemoryBytes: machine.memoryAvailableGb * GB,
+        totalMemoryBytes: machine.memoryTotalGb * GB,
+        diskFreeBytes: machine.diskFreeGb === null ? null : machine.diskFreeGb * GB,
+        diskTotalBytes: null,
+        pressure: {
+          memory: machine.pressure.memory,
+          cpu: machine.pressure.cpu,
+          io: machine.pressure.io,
+          disk: machine.pressure.disk,
+        },
+      };
+
 /**
  * `delegate_task` to a linked environment. The task's child is an ordinary
  * thread there, launched through the link; the parent here records the task
@@ -99,6 +169,15 @@ export class RemoteDelegation extends Context.Service<
         };
       },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
+    /**
+     * Picks an optimal linked peer for `delegate_task` when `requestedEnvironmentId`
+     * is omitted and `delegationLoadBalancingEnabled` is on. Returns `undefined`
+     * to keep execution local.
+     */
+    readonly selectEnvironment: (
+      scope: McpInvocationContext.McpInvocationScope,
+      requestedEnvironmentId?: EnvironmentId,
+    ) => Effect.Effect<EnvironmentId | undefined>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
      * one of this thread's tasks that has its result: like a follow-up to a
@@ -164,6 +243,8 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const hostResourcesOpt = yield* Effect.serviceOption(HostResources.HostResources);
   const random = yield* SecureRandom.SecureRandom;
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
@@ -1091,7 +1172,69 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  const selectEnvironment: RemoteDelegation["Service"]["selectEnvironment"] = Effect.fn(
+    "RemoteDelegation.selectEnvironment",
+  )(function* (scope, requestedEnvironmentId) {
+    if (requestedEnvironmentId !== undefined) return requestedEnvironmentId;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+    if (settings === null || !settings.delegationLoadBalancingEnabled) {
+      return undefined;
+    }
+    const allLinks = yield* links.list.pipe(Effect.orElseSucceed(() => []));
+    const peerEnvironmentIds = allLinks
+      .filter((link) => link.status === "reachable" && link.access === "full-access")
+      .map((link) => link.environmentId)
+      .filter((id) => id !== hereId);
+    if (peerEnvironmentIds.length === 0) return undefined;
+    const chosen = yield* selectDelegationEnvironment({
+      requestedEnvironmentId: undefined,
+      localEnvironmentId: hereId,
+      peerEnvironmentIds,
+      enabled: true,
+      weights: settings.delegationLoadBalancingWeights,
+      readResources: (environmentId) =>
+        environmentId === hereId
+          ? Option.match(hostResourcesOpt, {
+              onNone: () => Effect.succeed(null),
+              onSome: (hostResources) =>
+                Effect.all([hostResources.read, hostResources.readPressure], {
+                  concurrency: "unbounded",
+                }).pipe(
+                  Effect.map(([snapshot, pressure]): HostResourcesSnapshot => ({
+                    ...snapshot,
+                    pressure: {
+                      memory: pressure.memory,
+                      cpu: pressure.cpu,
+                      io: pressure.io,
+                      disk: pressure.disk,
+                    },
+                  })),
+                ),
+            })
+          : forwarding
+              .call(scope, RemoteEnvironmentReadTool, environmentId, { environmentId })
+              .pipe(
+                Effect.flatMap((info) =>
+                  DateTime.now.pipe(
+                    Effect.map((now) =>
+                      toHostResourcesSnapshot(info.machine, DateTime.toEpochMillis(now)),
+                    ),
+                  ),
+                ),
+                Effect.orElseSucceed(() => null),
+              ),
+    });
+    return chosen === hereId ? undefined : chosen;
+  });
+
+  return RemoteDelegation.of({
+    delegate,
+    selectEnvironment,
+    followUp,
+    cancel,
+    runStatus,
+    start,
+  });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

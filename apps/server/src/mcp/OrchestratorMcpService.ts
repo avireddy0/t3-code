@@ -2960,11 +2960,25 @@ const make = Effect.gen(function* () {
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
       const title = firstLineTitle(input.title);
-      const environmentId =
+      const explicitEnvironmentId =
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
-      if (input.target !== undefined && environmentId !== undefined) {
+      const autoEnvironmentId =
+        explicitEnvironmentId === undefined &&
+        input.target?.environmentId === undefined &&
+        input.target?.projectId === undefined
+          ? yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => null),
+              Effect.flatMap((settings) =>
+                settings?.delegationLoadBalancingEnabled === true
+                  ? remoteDelegation.selectEnvironment(callerScope, undefined)
+                  : Effect.undefined,
+              ),
+            )
+          : undefined;
+      const environmentId = explicitEnvironmentId ?? autoEnvironmentId;
+      if (environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
