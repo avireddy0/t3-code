@@ -1,11 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, type McpInvocationScope } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -13,43 +15,91 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 
 const local = EnvironmentId.make("env-local");
 const cloud = EnvironmentId.make("env-cloud");
+const m5 = EnvironmentId.make("env-m5");
+const expiredPeer = EnvironmentId.make("env-expired");
 const readOnlyPeer = EnvironmentId.make("env-readonly");
-const unreachablePeer = EnvironmentId.make("env-down");
+const projectId = ProjectId.make("proj-1");
+const inheritedInstance = ProviderInstanceId.make("inst-claude");
+const repoKey = "github.com/envision/test-repo";
 
 const scope = {
   environmentId: local,
-} as McpInvocationScope;
+  requestNamespace: "ns-1",
+  thread: { threadId: ThreadId.make("thread-1") },
+} as McpInvocationContext.McpInvocationScope;
+
+const baseContext = (
+  overrides: Partial<RemoteDelegation.DelegateAutoSelectContext> = {},
+): RemoteDelegation.DelegateAutoSelectContext => ({
+  parentProjectId: projectId,
+  localCheckoutClean: true,
+  inheritedInstanceId: inheritedInstance,
+  weights: { [local]: 50, [cloud]: 100 },
+  ...overrides,
+});
 
 const makeHarness = (opts: {
-  readonly enabled: boolean;
-  readonly weights?: Record<string, number>;
+  readonly canonicalKey?: string | null;
   readonly localCpu?: number;
   readonly localIoPressure?: "none" | "elevated" | "severe";
-  readonly remoteCall?: (envId: EnvironmentId) => Effect.Effect<unknown, unknown>;
+  readonly peerProjects?: ReadonlyArray<{ readonly canonicalKey: string }>;
+  readonly peerProviders?: ReadonlyArray<{
+    readonly providerInstanceId: string;
+    readonly driverKind: string;
+    readonly canRunChildTask: boolean;
+  }>;
+  readonly peerDiskPressure?: "none" | "elevated" | "severe";
+  readonly peerLoadPerCpu?: number | null;
+  readonly peerCpuUsedPercent?: number;
+  readonly extraLinks?: ReadonlyArray<Record<string, unknown>>;
 }) => {
-  const probed: EnvironmentId[] = [];
+  const calls: Array<{ readonly envId: EnvironmentId; readonly tool: string }> = [];
   const layer = RemoteDelegation.layer.pipe(
     Layer.provide(
       Layer.mock(PeerForwarding.PeerForwarding)({
-        call: (_scope, _tool, envId) => {
-          probed.push(envId);
-          if (opts.remoteCall) return opts.remoteCall(envId) as never;
+        call: (_scope, tool, envId) => {
+          calls.push({ envId, tool: tool.name });
+          if (tool.name === "t3_project_list") {
+            const projects = (opts.peerProjects ?? [{ canonicalKey: repoKey }]).map((p, i) => ({
+              id: ProjectId.make(`remote-${i}`),
+              title: `Repo ${i}`,
+              repositoryIdentity: { canonicalKey: p.canonicalKey },
+            }));
+            return Effect.succeed({ projects, nextCursor: null }) as never;
+          }
+          if (tool.name === "orchestrator_capabilities") {
+            return Effect.succeed({
+              providers: opts.peerProviders ?? [
+                {
+                  providerInstanceId: inheritedInstance,
+                  driverKind: "claudeAgent",
+                  canRunChildTask: true,
+                },
+              ],
+            }) as never;
+          }
           return Effect.succeed({
             environmentId: envId,
             machine: {
-              pressure: { memory: "none", cpu: "none", io: "none", disk: "none" },
+              pressure: {
+                memory: "none",
+                cpu: "none",
+                io: "none",
+                disk: opts.peerDiskPressure ?? "none",
+              },
               cpuCount: 16,
-              cpuUsedPercent: 5,
+              cpuUsedPercent: opts.peerCpuUsedPercent ?? 5,
               memoryAvailableGb: 56,
               memoryTotalGb: 64,
               diskFreeGb: 200,
+              ...(opts.peerLoadPerCpu === undefined ? {} : { loadPerCpu: opts.peerLoadPerCpu }),
+              activeThreadCount: 0,
             },
           }) as never;
         },
@@ -63,7 +113,23 @@ const makeHarness = (opts: {
             label: "cloud",
             status: "reachable",
             access: "full-access",
-            expiresAt: DateTime.makeUnsafe("2030-01-01T00:00:00.000Z"),
+            expiresAt: DateTime.makeUnsafe("2035-01-01T00:00:00.000Z"),
+            lastError: null,
+          },
+          {
+            environmentId: m5,
+            label: "m5",
+            status: "reachable",
+            access: "full-access",
+            expiresAt: DateTime.makeUnsafe("2035-01-01T00:00:00.000Z"),
+            lastError: null,
+          },
+          {
+            environmentId: expiredPeer,
+            label: "expired",
+            status: "reachable",
+            access: "full-access",
+            expiresAt: DateTime.makeUnsafe("2020-01-01T00:00:00.000Z"),
             lastError: null,
           },
           {
@@ -71,17 +137,10 @@ const makeHarness = (opts: {
             label: "ro",
             status: "reachable",
             access: "read-only",
-            expiresAt: DateTime.makeUnsafe("2030-01-01T00:00:00.000Z"),
+            expiresAt: DateTime.makeUnsafe("2035-01-01T00:00:00.000Z"),
             lastError: null,
           },
-          {
-            environmentId: unreachablePeer,
-            label: "down",
-            status: "unreachable",
-            access: "full-access",
-            expiresAt: DateTime.makeUnsafe("2030-01-01T00:00:00.000Z"),
-            lastError: "timeout",
-          },
+          ...(opts.extraLinks ?? []),
         ] as never),
       }),
     ),
@@ -109,74 +168,148 @@ const makeHarness = (opts: {
       }),
     ),
     Layer.provide(
-      ServerSettings.layerTest({
-        delegationLoadBalancingEnabled: opts.enabled,
-        delegationLoadBalancingWeights: opts.weights ?? {},
-      }),
-    ),
-    Layer.provide(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(local),
       }),
     ),
     Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
-    Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+    Layer.provide(
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        listActiveShellIndex: () => Effect.succeed([]),
+      }),
+    ),
     Layer.provide(Layer.mock(ProjectionStore.ProjectionStoreV2)({})),
-    Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
-    Layer.provide(Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({})),
+    Layer.provide(
+      Layer.mock(ProjectService.ProjectService)({
+        getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/repo" } as never),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+        resolve: () =>
+          Effect.succeed(
+            opts.canonicalKey === null
+              ? null
+              : ({ canonicalKey: opts.canonicalKey ?? repoKey } as never),
+          ),
+      }),
+    ),
     Layer.provide(NodeCrypto.layer),
   );
-  return { layer, probed };
+  return { layer, calls };
 };
 
 describe("RemoteDelegation.selectEnvironment", () => {
-  it.effect("returns undefined (local) without probing when disabled", () => {
-    const { layer, probed } = makeHarness({ enabled: false });
+  it.effect("stays local without probing when checkout is dirty or lacks a repo identity", () => {
+    const dirty = makeHarness({});
+    const noRepo = makeHarness({ canonicalKey: null });
     return Effect.gen(function* () {
+      const a = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(
+          scope,
+          undefined,
+          baseContext({ localCheckoutClean: false }),
+        );
+      }).pipe(Effect.provide(dirty.layer));
+      const b = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(scope, undefined, baseContext());
+      }).pipe(Effect.provide(noRepo.layer));
+      expect(a).toBeUndefined();
+      expect(b).toBeUndefined();
+      expect(dirty.calls).toEqual([]);
+      expect(noRepo.calls).toEqual([]);
+    });
+  });
+
+  it.effect("enforces explicit positive weights (default-deny 0) and skips expired links", () => {
+    const { layer, calls } = makeHarness({ localIoPressure: "severe" });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(
+        DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-31T00:00:00.000Z")),
+      );
       const remote = yield* RemoteDelegation.RemoteDelegation;
-      const picked = yield* remote.selectEnvironment(scope, undefined);
+      // Neither m5 nor expiredPeer is allowed even with local severe I/O.
+      const picked = yield* remote.selectEnvironment(
+        scope,
+        undefined,
+        baseContext({ weights: { [local]: 50, [expiredPeer]: 100 } }),
+      );
       expect(picked).toBeUndefined();
-      expect(probed).toEqual([]);
+      expect(calls).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("returns explicit requestedEnvironmentId immediately without probing", () => {
-    const { layer, probed } = makeHarness({ enabled: true });
+  it.effect("skips peers with missing or duplicate matching repository", () => {
+    const missing = makeHarness({ peerProjects: [], localIoPressure: "severe" });
+    const dup = makeHarness({
+      peerProjects: [{ canonicalKey: repoKey }, { canonicalKey: repoKey }],
+      localIoPressure: "severe",
+    });
+    return Effect.gen(function* () {
+      const a = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(scope, undefined, baseContext());
+      }).pipe(Effect.provide(missing.layer));
+      const b = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(scope, undefined, baseContext());
+      }).pipe(Effect.provide(dup.layer));
+      expect(a).toBeUndefined();
+      expect(b).toBeUndefined();
+    });
+  });
+
+  it.effect("skips peers missing a runnable provider instance", () => {
+    const { layer } = makeHarness({
+      peerProviders: [
+        {
+          providerInstanceId: inheritedInstance,
+          driverKind: "claudeAgent",
+          canRunChildTask: false,
+        },
+      ],
+      localIoPressure: "severe",
+    });
     return Effect.gen(function* () {
       const remote = yield* RemoteDelegation.RemoteDelegation;
-      const picked = yield* remote.selectEnvironment(scope, cloud);
-      expect(picked).toBe(cloud);
-      expect(probed).toEqual([]);
+      const picked = yield* remote.selectEnvironment(scope, undefined, baseContext());
+      expect(picked).toBeUndefined();
     }).pipe(Effect.provide(layer));
   });
 
   it.effect(
-    "routes to healthier reachable full-access peer and skips read-only/unreachable",
+    "excludes peers with severe disk pressure and preserves clientRequestId affinity",
     () => {
-      const { layer, probed } = makeHarness({
-        enabled: true,
-        localIoPressure: "severe",
-      });
+      const severeDisk = makeHarness({ peerDiskPressure: "severe", localCpu: 0.9 });
+      const healthy = makeHarness({ localIoPressure: "severe" });
       return Effect.gen(function* () {
-        const remote = yield* RemoteDelegation.RemoteDelegation;
-        const picked = yield* remote.selectEnvironment(scope, undefined);
-        expect(picked).toBe(cloud);
-        expect(probed).toEqual([cloud]);
-      }).pipe(Effect.provide(layer));
+        const diskPicked = yield* Effect.gen(function* () {
+          const remote = yield* RemoteDelegation.RemoteDelegation;
+          return yield* remote.selectEnvironment(scope, undefined, baseContext());
+        }).pipe(Effect.provide(severeDisk.layer));
+        expect(diskPicked).toBeUndefined();
+
+        const { first, second, callCount } = yield* Effect.gen(function* () {
+          const remote = yield* RemoteDelegation.RemoteDelegation;
+          const first = yield* remote.selectEnvironment(
+            scope,
+            undefined,
+            baseContext({ clientRequestId: "req-1" }),
+          );
+          const before = healthy.calls.length;
+          const second = yield* remote.selectEnvironment(
+            scope,
+            undefined,
+            baseContext({ clientRequestId: "req-1", localCheckoutClean: false }),
+          );
+          return { first, second, callCount: healthy.calls.length - before };
+        }).pipe(Effect.provide(healthy.layer));
+        expect(first).toBe(cloud);
+        expect(second).toBe(cloud);
+        expect(callCount).toBe(0);
+      });
     },
   );
-
-  it.effect("falls back cleanly to local (undefined) when peer probe fails", () => {
-    const { layer, probed } = makeHarness({
-      enabled: true,
-      localCpu: 0.2,
-      remoteCall: () => Effect.fail({ code: "unavailable", message: "timeout" }),
-    });
-    return Effect.gen(function* () {
-      const remote = yield* RemoteDelegation.RemoteDelegation;
-      const picked = yield* remote.selectEnvironment(scope, undefined);
-      expect(picked).toBeUndefined();
-      expect(probed).toEqual([cloud]);
-    }).pipe(Effect.provide(layer));
-  });
 });

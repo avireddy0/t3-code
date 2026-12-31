@@ -2964,28 +2964,14 @@ const make = Effect.gen(function* () {
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
-      const autoEnvironmentId =
-        explicitEnvironmentId === undefined &&
-        input.target?.environmentId === undefined &&
-        input.target?.projectId === undefined
-          ? yield* serverSettings.getSettings.pipe(
-              Effect.orElseSucceed(() => null),
-              Effect.flatMap((settings) =>
-                settings?.delegationLoadBalancingEnabled === true
-                  ? remoteDelegation.selectEnvironment(callerScope, undefined)
-                  : Effect.undefined,
-              ),
-            )
-          : undefined;
-      const environmentId = explicitEnvironmentId ?? autoEnvironmentId;
-      if (environmentId !== undefined) {
+      if (explicitEnvironmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
           ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId },
+          target: { ...input.target, environmentId: explicitEnvironmentId },
         });
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -3001,9 +2987,9 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
+      const activeForegroundRun = ThreadManagementService.latestActiveRun(parent);
       const parentRun =
-        ThreadManagementService.latestActiveRun(parent) ??
-        (yield* backgroundSubagentRun(scope, parent.thread.id));
+        activeForegroundRun ?? (yield* backgroundSubagentRun(scope, parent.thread.id));
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -3014,7 +3000,6 @@ const make = Effect.gen(function* () {
           "Delegated tasks require an active run owned by this MCP provider session.",
         );
       }
-      const providers = yield* loadProviders;
       const key = yield* requestKey(input.clientRequestId);
       const commandId = stableCommandId({
         scope,
@@ -3022,11 +3007,70 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const cwd = yield* parentWorkspaceCwd(parent);
+      const autoEnvironmentId =
+        input.target?.environmentId === undefined &&
+        input.target?.projectId === undefined &&
+        input.isolation !== "worktree" &&
+        !isRetryOfAcceptedDelegation &&
+        activeForegroundRun !== undefined
+          ? yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => null),
+              Effect.flatMap((settings) => {
+                if (settings?.delegationLoadBalancingEnabled !== true) return Effect.undefined;
+                const checkClean =
+                  parent.thread.worktreePath !== null || cwd === undefined
+                    ? Effect.succeed(false)
+                    : gitDriver
+                        .statusDetailsLocal(cwd, {
+                          includeDivergence: true,
+                          includeBranchChanges: false,
+                        })
+                        .pipe(
+                          Effect.timeoutOption("1 second"),
+                          Effect.map((opt) =>
+                            opt._tag === "Some"
+                              ? opt.value.isRepo &&
+                                !opt.value.hasWorkingTreeChanges &&
+                                opt.value.isDefaultBranch &&
+                                opt.value.aheadCount === 0
+                              : false,
+                          ),
+                          Effect.orElseSucceed(() => false),
+                        );
+                return checkClean.pipe(
+                  Effect.flatMap((localCheckoutClean) =>
+                    remoteDelegation.selectEnvironment(callerScope, undefined, {
+                      parentProjectId: parent.thread.projectId,
+                      localCheckoutClean,
+                      clientRequestId: input.clientRequestId,
+                      requestedDriverKind: input.target?.driverKind,
+                      requestedProviderInstanceId: input.target?.providerInstanceId,
+                      requestedModel: input.target?.model,
+                      inheritedInstanceId: parent.thread.modelSelection.instanceId,
+                      weights: settings.delegationLoadBalancingWeights,
+                    }),
+                  ),
+                );
+              }),
+            )
+          : undefined;
+      if (autoEnvironmentId !== undefined) {
+        const { taskId } = yield* remoteDelegation.delegate(scope, {
+          ...input,
+          ...(title === undefined ? {} : { title }),
+          target: { ...input.target, environmentId: autoEnvironmentId },
+        });
+        return yield* input.mode === "wait"
+          ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+          : readTask(scope, taskId, false, true);
+      }
+      const providers = yield* loadProviders;
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });

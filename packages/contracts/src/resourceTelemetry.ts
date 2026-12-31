@@ -80,6 +80,8 @@ export const HostResourcesPressure = Schema.Struct({
   cpu: HostPressureLevel,
   io: HostPressureLevel,
   memory: HostPressureLevel,
+  /** Absent from older servers. */
+  disk: Schema.optionalKey(HostPressureLevel),
 });
 export type HostResourcesPressure = typeof HostResourcesPressure.Type;
 

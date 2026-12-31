@@ -289,6 +289,9 @@ describe("HostResources.layer", () => {
       setup(0.25);
       host.load = 10;
       const hostResources = yield* HostResources.HostResources;
+      const beforePressure = yield* read;
+      expect(beforePressure.pressure).toBeUndefined();
+      yield* TestClock.adjust("6 seconds");
       yield* hostResources.readPressure;
       const snapshot = yield* read;
 
@@ -296,6 +299,7 @@ describe("HostResources.layer", () => {
         cpu: "severe",
         io: "elevated",
         memory: "none",
+        disk: "none",
       });
       assert.closeTo(snapshot.loadPerCpu ?? Number.NaN, 10 / 8, 1e-9);
     }).pipe(

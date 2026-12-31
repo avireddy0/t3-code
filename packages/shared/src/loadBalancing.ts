@@ -34,11 +34,13 @@ export function chooseLoadBalancedEnvironment(
       continue;
     }
     const pressure = resources.pressure;
+    const psiCalm = pressure !== undefined && pressure.cpu === "none" && pressure.io === "none";
     if (
       pressure?.io === "severe" ||
       pressure?.cpu === "severe" ||
       pressure?.memory === "severe" ||
-      (resources.loadPerCpu ?? 0) >= MAX_LOAD_PER_CPU
+      pressure?.disk === "severe" ||
+      (!psiCalm && (resources.loadPerCpu ?? 0) >= MAX_LOAD_PER_CPU)
     ) {
       continue;
     }
@@ -47,7 +49,8 @@ export function chooseLoadBalancedEnvironment(
     const elevated =
       pressure?.io === "elevated" ||
       pressure?.cpu === "elevated" ||
-      pressure?.memory === "elevated";
+      pressure?.memory === "elevated" ||
+      pressure?.disk === "elevated";
     const pressureMultiplier = elevated ? ELEVATED_PRESSURE_MULTIPLIER : 1;
     const activeThreads = Math.max(0, resources.activeThreadCount ?? 0);
     const slotDamping = 1 / (1 + activeThreads);

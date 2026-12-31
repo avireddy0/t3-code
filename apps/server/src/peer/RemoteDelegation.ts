@@ -54,7 +54,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -107,6 +106,8 @@ const RemoteEnvironmentReadTool = Tool.make("t3_environment_read", {
         memoryAvailableGb: Schema.Number,
         memoryTotalGb: Schema.Number,
         diskFreeGb: Schema.NullOr(Schema.Number),
+        loadPerCpu: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+        activeThreadCount: Schema.optionalKey(Schema.Number),
       }),
     ),
   }),
@@ -115,21 +116,35 @@ const RemoteEnvironmentReadTool = Tool.make("t3_environment_read", {
 });
 
 const GB = 1e9;
+const MAX_AFFINITY_ENTRIES = 1024;
+
+export interface DelegateAutoSelectContext {
+  readonly parentProjectId: ProjectId;
+  readonly localCheckoutClean: boolean;
+  readonly clientRequestId?: string | undefined;
+  readonly requestedDriverKind?: ProviderDriverKind | undefined;
+  readonly requestedProviderInstanceId?: ProviderInstanceId | undefined;
+  readonly requestedModel?: string | undefined;
+  readonly inheritedInstanceId: ProviderInstanceId;
+  readonly weights: Readonly<Record<string, number>>;
+}
 
 const toHostResourcesSnapshot = (
   machine:
     | {
         readonly pressure: {
-          readonly memory: typeof HostPressureLevel.Type;
-          readonly cpu: typeof HostPressureLevel.Type;
-          readonly io: typeof HostPressureLevel.Type;
-          readonly disk: typeof HostPressureLevel.Type;
+          readonly memory: HostPressureLevel;
+          readonly cpu: HostPressureLevel;
+          readonly io: HostPressureLevel;
+          readonly disk: HostPressureLevel;
         };
         readonly cpuCount: number;
         readonly cpuUsedPercent: number | null;
         readonly memoryAvailableGb: number;
         readonly memoryTotalGb: number;
         readonly diskFreeGb: number | null;
+        readonly loadPerCpu?: number | null | undefined;
+        readonly activeThreadCount?: number | undefined;
       }
     | undefined,
   sampledAt: number,
@@ -150,6 +165,10 @@ const toHostResourcesSnapshot = (
           io: machine.pressure.io,
           disk: machine.pressure.disk,
         },
+        ...(machine.loadPerCpu === undefined ? {} : { loadPerCpu: machine.loadPerCpu }),
+        ...(machine.activeThreadCount === undefined
+          ? {}
+          : { activeThreadCount: machine.activeThreadCount }),
       };
 
 /**
@@ -177,6 +196,7 @@ export class RemoteDelegation extends Context.Service<
     readonly selectEnvironment: (
       scope: McpInvocationContext.McpInvocationScope,
       requestedEnvironmentId?: EnvironmentId,
+      context?: DelegateAutoSelectContext,
     ) => Effect.Effect<EnvironmentId | undefined>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
@@ -243,8 +263,18 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-  const serverSettings = yield* ServerSettings.ServerSettingsService;
   const hostResourcesOpt = yield* Effect.serviceOption(HostResources.HostResources);
+  const requestAffinity = new Map<string, EnvironmentId>();
+  const rememberAffinity = (key: string | undefined, environmentId: EnvironmentId) => {
+    if (key === undefined) return;
+    if (requestAffinity.has(key)) {
+      requestAffinity.delete(key);
+    } else if (requestAffinity.size >= MAX_AFFINITY_ENTRIES) {
+      const oldest = requestAffinity.keys().next().value;
+      if (oldest !== undefined) requestAffinity.delete(oldest);
+    }
+    requestAffinity.set(key, environmentId);
+  };
   const random = yield* SecureRandom.SecureRandom;
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
@@ -1172,35 +1202,144 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
+  const peerHasExactProject = Effect.fn("RemoteDelegation.peerHasExactProject")(
+    function* (
+      scope: McpInvocationContext.McpInvocationScope,
+      environmentId: EnvironmentId,
+      canonicalKey: string,
+    ) {
+      let matchCount = 0;
+      let cursor: number | null = 0;
+      while (cursor !== null) {
+        const listed: Tool.Success<typeof ProjectToolkit.tools.t3_project_list> =
+          yield* forwarding.call(scope, ProjectToolkit.tools.t3_project_list, environmentId, {
+            cursor,
+            limit: 100,
+          });
+        matchCount += listed.projects.filter(
+          (project) => project.repositoryIdentity?.canonicalKey === canonicalKey,
+        ).length;
+        if (matchCount > 1) return false;
+        cursor = listed.nextCursor;
+      }
+      return matchCount === 1;
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
+  const peerCanRunProvider = (
+    scope: McpInvocationContext.McpInvocationScope,
+    environmentId: EnvironmentId,
+    context: DelegateAutoSelectContext,
+  ) =>
+    forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {}).pipe(
+      Effect.map(({ providers }) => {
+        if (context.requestedProviderInstanceId !== undefined) {
+          const named = providers.find(
+            (provider) =>
+              provider.providerInstanceId === context.requestedProviderInstanceId &&
+              provider.canRunChildTask,
+          );
+          if (named === undefined) return false;
+          if (
+            context.requestedDriverKind !== undefined &&
+            named.driverKind !== context.requestedDriverKind
+          ) {
+            return false;
+          }
+          return (
+            context.requestedModel !== undefined ||
+            named.providerInstanceId === context.inheritedInstanceId
+          );
+        }
+        if (context.requestedDriverKind !== undefined) {
+          const candidates = providers.filter(
+            (provider) =>
+              provider.driverKind === context.requestedDriverKind && provider.canRunChildTask,
+          );
+          if (candidates.length === 0) return false;
+          return (
+            context.requestedModel !== undefined ||
+            candidates.some((p) => p.providerInstanceId === context.inheritedInstanceId)
+          );
+        }
+        return providers.some(
+          (provider) =>
+            provider.providerInstanceId === context.inheritedInstanceId && provider.canRunChildTask,
+        );
+      }),
+      Effect.orElseSucceed(() => false),
+    );
+
   const selectEnvironment: RemoteDelegation["Service"]["selectEnvironment"] = Effect.fn(
     "RemoteDelegation.selectEnvironment",
-  )(function* (scope, requestedEnvironmentId) {
+  )(function* (scope, requestedEnvironmentId, context) {
     if (requestedEnvironmentId !== undefined) return requestedEnvironmentId;
-    const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (settings === null || !settings.delegationLoadBalancingEnabled) {
+    if (context === undefined) return undefined;
+    const affinityKey =
+      context.clientRequestId === undefined
+        ? undefined
+        : `${scope.requestNamespace}:${scope.thread?.threadId ?? ""}:${context.clientRequestId}`;
+    if (affinityKey !== undefined && requestAffinity.has(affinityKey)) {
+      const remembered = requestAffinity.get(affinityKey)!;
+      return remembered === hereId ? undefined : remembered;
+    }
+    if (!context.localCheckoutClean) {
+      rememberAffinity(affinityKey, hereId);
+      return undefined;
+    }
+    const hereProject = yield* projects.getById(context.parentProjectId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const canonicalKey =
+      hereProject === undefined
+        ? undefined
+        : (yield* repositoryIdentities
+            .resolve(hereProject.workspaceRoot)
+            .pipe(Effect.orElseSucceed(() => null)))?.canonicalKey;
+    if (canonicalKey === undefined) {
+      rememberAffinity(affinityKey, hereId);
       return undefined;
     }
     const allLinks = yield* links.list.pipe(Effect.orElseSucceed(() => []));
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const peerEnvironmentIds = allLinks
-      .filter((link) => link.status === "reachable" && link.access === "full-access")
-      .map((link) => link.environmentId)
-      .filter((id) => id !== hereId);
-    if (peerEnvironmentIds.length === 0) return undefined;
+      .filter(
+        (link) =>
+          link.status === "reachable" &&
+          link.access === "full-access" &&
+          link.environmentId !== hereId &&
+          DateTime.toEpochMillis(link.expiresAt) > nowMs &&
+          (context.weights[link.environmentId] ?? 0) > 0,
+      )
+      .map((link) => link.environmentId);
+    if (peerEnvironmentIds.length === 0) {
+      rememberAffinity(affinityKey, hereId);
+      return undefined;
+    }
     const chosen = yield* selectDelegationEnvironment({
       requestedEnvironmentId: undefined,
       localEnvironmentId: hereId,
       peerEnvironmentIds,
       enabled: true,
-      weights: settings.delegationLoadBalancingWeights,
+      weights: context.weights,
       readResources: (environmentId) =>
         environmentId === hereId
           ? Option.match(hostResourcesOpt, {
               onNone: () => Effect.succeed(null),
               onSome: (hostResources) =>
-                Effect.all([hostResources.read, hostResources.readPressure], {
-                  concurrency: "unbounded",
-                }).pipe(
-                  Effect.map(([snapshot, pressure]): HostResourcesSnapshot => ({
+                Effect.all(
+                  [
+                    hostResources.read,
+                    hostResources.readPressure,
+                    threads.listActiveShellIndex().pipe(Effect.orElseSucceed(() => [])),
+                  ],
+                  {
+                    concurrency: "unbounded",
+                  },
+                ).pipe(
+                  Effect.map(([snapshot, pressure, shellIndex]): HostResourcesSnapshot => ({
                     ...snapshot,
                     pressure: {
                       memory: pressure.memory,
@@ -1208,22 +1347,36 @@ const make = Effect.gen(function* () {
                       io: pressure.io,
                       disk: pressure.disk,
                     },
+                    activeThreadCount: shellIndex.filter((entry) => entry.mayBeLive).length,
                   })),
                 ),
             })
-          : forwarding
-              .call(scope, RemoteEnvironmentReadTool, environmentId, { environmentId })
-              .pipe(
-                Effect.flatMap((info) =>
-                  DateTime.now.pipe(
-                    Effect.map((now) =>
-                      toHostResourcesSnapshot(info.machine, DateTime.toEpochMillis(now)),
-                    ),
-                  ),
-                ),
-                Effect.orElseSucceed(() => null),
+          : Effect.all(
+              [
+                peerHasExactProject(scope, environmentId, canonicalKey),
+                peerCanRunProvider(scope, environmentId, context),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(
+              Effect.flatMap(([hasProject, hasProvider]) =>
+                !hasProject || !hasProvider
+                  ? Effect.succeed(null)
+                  : forwarding
+                      .call(scope, RemoteEnvironmentReadTool, environmentId, { environmentId })
+                      .pipe(
+                        Effect.flatMap((info) =>
+                          DateTime.now.pipe(
+                            Effect.map((now) =>
+                              toHostResourcesSnapshot(info.machine, DateTime.toEpochMillis(now)),
+                            ),
+                          ),
+                        ),
+                        Effect.orElseSucceed(() => null),
+                      ),
               ),
+            ),
     });
+    rememberAffinity(affinityKey, chosen);
     return chosen === hereId ? undefined : chosen;
   });
 

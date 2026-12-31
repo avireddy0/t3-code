@@ -90,9 +90,36 @@ describe("selectDelegationEnvironment", () => {
         localEnvironmentId: local,
         peerEnvironmentIds: [peerA, peerB],
         enabled: true,
+        weights: { [local]: 50, [peerA]: 50, [peerB]: 50 },
         readResources: (id) => Effect.succeed(byEnv[id] ?? null),
       });
       expect(selected).toBe(peerB);
+    }),
+  );
+
+  it.effect("excludes peers without an explicit positive weight (default-deny 0)", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const now = yield* Clock.currentTimeMillis;
+      const selected = yield* selectDelegationEnvironment({
+        localEnvironmentId: local,
+        peerEnvironmentIds: [peerA, peerB],
+        enabled: true,
+        readResources: (id) => {
+          probes++;
+          return Effect.succeed(
+            snapshot(now, {
+              pressure: {
+                cpu: "none",
+                io: id === local ? "severe" : "none",
+                memory: "none",
+              },
+            }),
+          );
+        },
+      });
+      expect(selected).toBe(local);
+      expect(probes).toBe(0);
     }),
   );
 
@@ -122,6 +149,7 @@ describe("selectDelegationEnvironment", () => {
           localEnvironmentId: local,
           peerEnvironmentIds: [peerA, peerB],
           enabled: true,
+          weights: { [local]: 50, [peerA]: 50, [peerB]: 50 },
           probeTimeout: "2 seconds",
           readResources: (id) => {
             if (id === peerA) return Effect.never;
@@ -147,6 +175,7 @@ describe("selectDelegationEnvironment", () => {
           localEnvironmentId: local,
           peerEnvironmentIds: [peerA, peerB],
           enabled: true,
+          weights: { [local]: 50, [peerA]: 50, [peerB]: 50 },
           readResources: () => Effect.fail("unreachable" as const),
         });
         expect(failed).toBe(local);
@@ -155,6 +184,7 @@ describe("selectDelegationEnvironment", () => {
           localEnvironmentId: local,
           peerEnvironmentIds: [peerA, peerB],
           enabled: true,
+          weights: { [local]: 50, [peerA]: 50, [peerB]: 50 },
           readResources: (id) =>
             Effect.succeed(
               snapshot(now, {

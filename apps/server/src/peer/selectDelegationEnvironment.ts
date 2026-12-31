@@ -6,7 +6,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 const DEFAULT_PROBE_TIMEOUT = Duration.seconds(2);
-const DEFAULT_ENVIRONMENT_WEIGHT = 50;
+const DEFAULT_LOCAL_WEIGHT = 50;
+const DEFAULT_PEER_WEIGHT = 0;
 
 export interface SelectDelegationEnvironmentInput<E = never> {
   /** Explicit caller target; returned immediately when provided. */
@@ -23,8 +24,8 @@ export interface SelectDelegationEnvironmentInput<E = never> {
 
 /**
  * Selects an optimal environment for delegated work when `requestedEnvironmentId`
- * is omitted and server-side load balancing is enabled. Reuses the shared
- * `chooseLoadBalancedEnvironment` scorer and falls back safely to
+ * is omitted and server-side load balancing is enabled. Peers without an explicit
+ * positive weight default to 0 (excluded). Falls back safely to
  * `localEnvironmentId` on timeout, probe failure, or when no candidate qualifies.
  */
 export const selectDelegationEnvironment = Effect.fn("selectDelegationEnvironment")(function* <E>(
@@ -36,8 +37,14 @@ export const selectDelegationEnvironment = Effect.fn("selectDelegationEnvironmen
   if (!input.enabled || input.peerEnvironmentIds.length === 0) {
     return input.localEnvironmentId;
   }
+  const eligiblePeers = input.peerEnvironmentIds.filter(
+    (id) => id !== input.localEnvironmentId && (input.weights?.[id] ?? DEFAULT_PEER_WEIGHT) > 0,
+  );
+  if (eligiblePeers.length === 0) {
+    return input.localEnvironmentId;
+  }
   const probeTimeout = input.probeTimeout ?? DEFAULT_PROBE_TIMEOUT;
-  const environmentIds = [...new Set([input.localEnvironmentId, ...input.peerEnvironmentIds])];
+  const environmentIds = [...new Set([input.localEnvironmentId, ...eligiblePeers])];
   const candidates = yield* Effect.forEach(
     environmentIds,
     (environmentId) =>
@@ -50,7 +57,11 @@ export const selectDelegationEnvironment = Effect.fn("selectDelegationEnvironmen
               environmentId,
               resources: Option.getOrNull(result),
               receivedAt,
-              weight: input.weights?.[environmentId] ?? DEFAULT_ENVIRONMENT_WEIGHT,
+              weight:
+                input.weights?.[environmentId] ??
+                (environmentId === input.localEnvironmentId
+                  ? DEFAULT_LOCAL_WEIGHT
+                  : DEFAULT_PEER_WEIGHT),
             })),
           ),
         ),

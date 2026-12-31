@@ -241,6 +241,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const config = yield* Config.ServerConfig;
   const levels = yield* Ref.make(CALM);
+  const pressureSampled = yield* Ref.make(false);
   const unreadSamples = yield* Ref.make({ memory: 0, cpu: 0, io: 0, disk: 0 });
   const lastAgentCpu = yield* Ref.make<{
     readonly at: number;
@@ -347,6 +348,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       disk: unread.disk >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.disk,
     } satisfies PressureLevels;
     yield* Ref.set(levels, next);
+    yield* Ref.set(pressureSampled, true);
 
     // CPU use is a difference of two readings, so it is read every sample while the scopes exist.
     const now = yield* Clock.currentTimeMillis;
@@ -505,10 +507,12 @@ const make = Effect.fn("makeHostResources")(function* () {
       );
     }
     const disk = yield* diskSpace;
+    const hasPressure = yield* Ref.get(pressureSampled);
     const currentLevels = yield* Ref.get(levels);
     const rawLoad = platform !== "win32" ? NodeOS.loadavg()[0] : undefined;
+    const hostCpuCount = Math.max(1, NodeOS.availableParallelism());
     const loadPerCpu =
-      rawLoad !== undefined && Number.isFinite(rawLoad) ? rawLoad / Math.max(1, cpuCount) : null;
+      rawLoad !== undefined && Number.isFinite(rawLoad) ? rawLoad / hostCpuCount : null;
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -517,11 +521,16 @@ const make = Effect.fn("makeHostResources")(function* () {
       totalMemoryBytes,
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
-      pressure: {
-        cpu: currentLevels.cpu,
-        io: currentLevels.io,
-        memory: currentLevels.memory,
-      },
+      ...(hasPressure
+        ? {
+            pressure: {
+              cpu: currentLevels.cpu,
+              io: currentLevels.io,
+              memory: currentLevels.memory,
+              disk: currentLevels.disk,
+            },
+          }
+        : {}),
       loadPerCpu,
     };
   });

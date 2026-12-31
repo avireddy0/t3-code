@@ -29,7 +29,7 @@ describe("chooseLoadBalancedEnvironment", () => {
     ).toBe("legacy-a");
   });
 
-  it("hard-excludes candidates with severe cpu, io, or memory pressure", () => {
+  it("hard-excludes candidates with severe cpu, io, memory, or disk pressure", () => {
     expect(
       chooseLoadBalancedEnvironment(
         [
@@ -48,13 +48,21 @@ describe("chooseLoadBalancedEnvironment", () => {
             resources: { ...base, pressure: { cpu: "none", io: "none", memory: "severe" } },
             weight: 10,
           },
+          {
+            environmentId: "severe-disk",
+            resources: {
+              ...base,
+              pressure: { cpu: "none", io: "none", memory: "none", disk: "severe" },
+            },
+            weight: 10,
+          },
         ],
         now,
       ),
     ).toBeNull();
   });
 
-  it("hard-excludes candidates whose loadPerCpu is at or above 2.0", () => {
+  it("hard-excludes loadPerCpu >= 2.0 when PSI is absent or pressured, not when PSI is calm", () => {
     expect(
       chooseLoadBalancedEnvironment(
         [
@@ -65,7 +73,11 @@ describe("chooseLoadBalancedEnvironment", () => {
           },
           {
             environmentId: "overloaded-high",
-            resources: { ...base, loadPerCpu: 3.5 },
+            resources: {
+              ...base,
+              loadPerCpu: 3.5,
+              pressure: { cpu: "elevated", io: "none", memory: "none" },
+            },
             weight: 10,
           },
         ],
@@ -77,8 +89,12 @@ describe("chooseLoadBalancedEnvironment", () => {
       chooseLoadBalancedEnvironment(
         [
           {
-            environmentId: "near-limit",
-            resources: { ...base, loadPerCpu: 1.99 },
+            environmentId: "calm-psi-d-state",
+            resources: {
+              ...base,
+              loadPerCpu: 2.5,
+              pressure: { cpu: "none", io: "none", memory: "none" },
+            },
             weight: 1,
           },
           {
@@ -89,7 +105,7 @@ describe("chooseLoadBalancedEnvironment", () => {
         ],
         now,
       ),
-    ).toBe("near-limit");
+    ).toBe("calm-psi-d-state");
   });
 
   it("treats null loadPerCpu (e.g. Windows) as unpenalized", () => {

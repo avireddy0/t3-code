@@ -56,6 +56,10 @@ const Machine = Schema.Struct({
   memoryAvailableGb: Schema.Number,
   memoryTotalGb: Schema.Number,
   diskFreeGb: Schema.NullOr(Schema.Number),
+  /** One-minute load average per host CPU; null on Windows or absent from older servers. */
+  loadPerCpu: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  /** Active threads on this host that may be live; absent from older servers. */
+  activeThreadCount: Schema.optionalKey(Schema.Number),
 });
 const EnvironmentReadTool = Tool.make("t3_environment_read", {
   ...shared,
