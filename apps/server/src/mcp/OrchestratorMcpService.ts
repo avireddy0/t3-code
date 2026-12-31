@@ -67,6 +67,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
+import { derive as deriveIds } from "@t3tools/provider-core/server/IdAllocator";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -2960,18 +2961,18 @@ const make = Effect.gen(function* () {
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
       const title = firstLineTitle(input.title);
-      const environmentId =
+      const explicitEnvironmentId =
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
-      if (input.target !== undefined && environmentId !== undefined) {
+      if (explicitEnvironmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
           ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId },
+          target: { ...input.target, environmentId: explicitEnvironmentId },
         });
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -2987,9 +2988,29 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
+      const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "delegate-task",
+      });
+      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      if (!isRetryOfAcceptedDelegation && input.clientRequestId !== undefined) {
+        const remoteCommandId = stableCommandId({
+          scope,
+          requestKey: key,
+          operation: "remote-delegate",
+        });
+        if (yield* threadManagement.hasReceipt(remoteCommandId)) {
+          const taskId = deriveIds.delegatedTaskNode({ commandId: remoteCommandId });
+          return yield* input.mode === "wait"
+            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+            : readTask(scope, taskId, false, true);
+        }
+      }
+      const activeForegroundRun = ThreadManagementService.latestActiveRun(parent);
       const parentRun =
-        ThreadManagementService.latestActiveRun(parent) ??
-        (yield* backgroundSubagentRun(scope, parent.thread.id));
+        activeForegroundRun ?? (yield* backgroundSubagentRun(scope, parent.thread.id));
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -3000,19 +3021,90 @@ const make = Effect.gen(function* () {
           "Delegated tasks require an active run owned by this MCP provider session.",
         );
       }
+      const cwd = yield* parentWorkspaceCwd(parent);
+      const autoEnvironmentId =
+        input.target?.environmentId === undefined &&
+        input.target?.projectId === undefined &&
+        input.isolation !== "worktree" &&
+        !isRetryOfAcceptedDelegation &&
+        activeForegroundRun !== undefined
+          ? yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => null),
+              Effect.flatMap((settings) => {
+                if (settings?.delegationLoadBalancingEnabled !== true) return Effect.undefined;
+                const checkClean =
+                  parent.thread.worktreePath !== null || cwd === undefined
+                    ? Effect.succeed(false)
+                    : gitDriver
+                        .statusDetailsLocal(cwd, {
+                          includeDivergence: true,
+                          includeBranchChanges: false,
+                        })
+                        .pipe(
+                          Effect.timeoutOption("1 second"),
+                          Effect.map((opt) =>
+                            opt._tag === "Some"
+                              ? opt.value.isRepo &&
+                                !opt.value.hasWorkingTreeChanges &&
+                                opt.value.isDefaultBranch &&
+                                opt.value.aheadCount === 0 &&
+                                opt.value.behindCount === 0
+                              : false,
+                          ),
+                          Effect.orElseSucceed(() => false),
+                        );
+                return checkClean.pipe(
+                  Effect.flatMap((localCheckoutClean) =>
+                    remoteDelegation.selectEnvironment(callerScope, undefined, {
+                      parentProjectId: parent.thread.projectId,
+                      localCheckoutClean,
+                      clientRequestId: input.clientRequestId,
+                      requestedDriverKind: input.target?.driverKind,
+                      requestedProviderInstanceId: input.target?.providerInstanceId,
+                      requestedModel: input.target?.model,
+                      inheritedInstanceId: parent.thread.modelSelection.instanceId,
+                      inheritedModel: parent.thread.modelSelection.model,
+                      weights: settings.delegationLoadBalancingWeights,
+                    }),
+                  ),
+                );
+              }),
+            )
+          : undefined;
+      if (autoEnvironmentId !== undefined) {
+        const preLaunchRefusals = new Set([
+          "provider_unavailable",
+          "model_unavailable",
+          "target_required",
+          "invalid_request",
+          "capability_denied",
+          "thread_not_found",
+          "runtime_mode_escalation_denied",
+          "interaction_mode_escalation_denied",
+        ]);
+        const { taskId } = yield* remoteDelegation
+          .delegate(scope, {
+            ...input,
+            ...(title === undefined ? {} : { title }),
+            target: { ...input.target, environmentId: autoEnvironmentId },
+          })
+          .pipe(
+            Effect.tapError((error) =>
+              preLaunchRefusals.has(error.code)
+                ? remoteDelegation.clearAffinity(callerScope, input.clientRequestId)
+                : Effect.void,
+            ),
+          );
+        return yield* input.mode === "wait"
+          ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+          : readTask(scope, taskId, false, true);
+      }
       const providers = yield* loadProviders;
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({
-        scope,
-        requestKey: key,
-        operation: "delegate-task",
-      });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });

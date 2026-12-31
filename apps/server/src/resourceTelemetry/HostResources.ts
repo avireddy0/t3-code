@@ -55,9 +55,10 @@ function pinnedCpu(stat: string, allowed: ReadonlySet<number>) {
     const counters = (fields ?? "").trim().split(/\s+/).map(Number);
     const at = (index: number) => counters[index] ?? 0;
     // user nice system idle iowait irq softirq steal
-    const idle = at(3) + at(4);
+    // iowait is stalled time waiting on I/O, not idle capacity.
+    const idle = at(3);
     cpu.idle += idle;
-    cpu.total += idle + at(0) + at(1) + at(2) + at(5) + at(6) + at(7);
+    cpu.total += at(0) + at(1) + at(2) + at(3) + at(4) + at(5) + at(6) + at(7);
     cpu.count++;
   }
   return cpu.count > 0 ? cpu : null;
@@ -240,6 +241,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const config = yield* Config.ServerConfig;
   const levels = yield* Ref.make(CALM);
+  const pressureSampled = yield* Ref.make(false);
   const unreadSamples = yield* Ref.make({ memory: 0, cpu: 0, io: 0, disk: 0 });
   const lastAgentCpu = yield* Ref.make<{
     readonly at: number;
@@ -346,6 +348,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       disk: unread.disk >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.disk,
     } satisfies PressureLevels;
     yield* Ref.set(levels, next);
+    yield* Ref.set(pressureSampled, true);
 
     // CPU use is a difference of two readings, so it is read every sample while the scopes exist.
     const now = yield* Clock.currentTimeMillis;
@@ -504,6 +507,12 @@ const make = Effect.fn("makeHostResources")(function* () {
       );
     }
     const disk = yield* diskSpace;
+    const hasPressure = yield* Ref.get(pressureSampled);
+    const currentLevels = yield* Ref.get(levels);
+    const rawLoad = platform !== "win32" ? NodeOS.loadavg()[0] : undefined;
+    const hostCpuCount = Math.max(1, NodeOS.cpus().length);
+    const loadPerCpu =
+      rawLoad !== undefined && Number.isFinite(rawLoad) ? rawLoad / hostCpuCount : null;
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -512,6 +521,17 @@ const make = Effect.fn("makeHostResources")(function* () {
       totalMemoryBytes,
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
+      ...(hasPressure
+        ? {
+            pressure: {
+              cpu: currentLevels.cpu,
+              io: currentLevels.io,
+              memory: currentLevels.memory,
+              disk: currentLevels.disk,
+            },
+          }
+        : {}),
+      loadPerCpu,
     };
   });
 

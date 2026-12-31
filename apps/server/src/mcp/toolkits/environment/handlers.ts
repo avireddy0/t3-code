@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -35,9 +36,17 @@ const gigabytes = (bytes: number) => Math.round((bytes / GB) * 10) / 10;
 
 const machine = Effect.gen(function* () {
   const hostResources = yield* HostResources.HostResources;
-  const [snapshot, pressure] = yield* Effect.all([hostResources.read, hostResources.readPressure], {
-    concurrency: "unbounded",
-  });
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const [snapshot, pressure, shellIndex] = yield* Effect.all(
+    [
+      hostResources.read,
+      hostResources.readPressure,
+      threads.listActiveShellIndex().pipe(Effect.orElseSucceed(() => [])),
+    ],
+    {
+      concurrency: "unbounded",
+    },
+  );
   return {
     pressure: {
       memory: pressure.memory,
@@ -54,6 +63,8 @@ const machine = Effect.gen(function* () {
       snapshot.diskFreeBytes === undefined || snapshot.diskFreeBytes === null
         ? null
         : gigabytes(snapshot.diskFreeBytes),
+    ...(snapshot.loadPerCpu === undefined ? {} : { loadPerCpu: snapshot.loadPerCpu }),
+    activeThreadCount: shellIndex.filter((entry) => entry.mayBeLive).length,
   };
 });
 

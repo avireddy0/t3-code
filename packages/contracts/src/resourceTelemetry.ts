@@ -76,6 +76,15 @@ export function hostPressureCulprit(
   return pressure.heaviestAgents.find((agent) => agent.threadId === threadId) ?? null;
 }
 
+export const HostResourcesPressure = Schema.Struct({
+  cpu: HostPressureLevel,
+  io: HostPressureLevel,
+  memory: HostPressureLevel,
+  /** Absent from older servers. */
+  disk: Schema.optionalKey(HostPressureLevel),
+});
+export type HostResourcesPressure = typeof HostResourcesPressure.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
@@ -85,6 +94,12 @@ export const HostResourcesSnapshot = Schema.Struct({
   /** Absent from older servers. */
   diskFreeBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   diskTotalBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  /** Absent from older servers. */
+  pressure: Schema.optionalKey(HostResourcesPressure),
+  /** One-minute load average per CPU; null on Windows or absent from older servers. */
+  loadPerCpu: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  /** Active threads currently executing on this host; absent from older servers. */
+  activeThreadCount: Schema.optionalKey(NonNegativeInt),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 
