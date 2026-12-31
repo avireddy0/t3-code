@@ -1259,18 +1259,20 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     context: DelegateAutoSelectContext,
   ) => {
-    const usesInheritedInstance =
-      (context.requestedProviderInstanceId === undefined &&
-        context.requestedDriverKind === undefined) ||
-      context.requestedProviderInstanceId === context.inheritedInstanceId;
-    const effectiveModel =
-      context.requestedModel ?? (usesInheritedInstance ? context.inheritedModel : undefined);
+    if (
+      context.requestedProviderInstanceId !== undefined &&
+      context.requestedProviderInstanceId !== context.inheritedInstanceId &&
+      context.requestedModel === undefined
+    ) {
+      return Effect.succeed(false);
+    }
+    const effectiveModel = context.requestedModel ?? context.inheritedModel;
     const matchesModel = (models: ReadonlyArray<{ readonly id: string }>) =>
-      effectiveModel === undefined || models.some((model) => model.id === effectiveModel);
+      models.some((model) => model.id === effectiveModel);
     return forwarding
       .call(scope, RemoteCapabilitiesTool, environmentId, {
         environmentId,
-        ...(effectiveModel === undefined ? {} : { search: effectiveModel }),
+        search: effectiveModel,
       })
       .pipe(
         Effect.map(({ providers }) => {
@@ -1294,15 +1296,18 @@ const make = Effect.gen(function* () {
               (provider) =>
                 provider.driverKind === context.requestedDriverKind && provider.canRunChildTask,
             );
-            if (candidates.length === 0) return false;
-            if (context.requestedModel !== undefined) {
-              return candidates.some((provider) => matchesModel(provider.models));
+            const chosen =
+              candidates.find(
+                (provider) => provider.providerInstanceId === context.inheritedInstanceId,
+              ) ?? candidates[0];
+            if (chosen === undefined) return false;
+            if (
+              context.requestedModel === undefined &&
+              chosen.providerInstanceId !== context.inheritedInstanceId
+            ) {
+              return false;
             }
-            return candidates.some(
-              (provider) =>
-                provider.providerInstanceId === context.inheritedInstanceId &&
-                provider.models.some((model) => model.id === context.inheritedModel),
-            );
+            return matchesModel(chosen.models);
           }
           return providers.some(
             (provider) =>
@@ -1433,7 +1438,7 @@ const make = Effect.gen(function* () {
           }),
         ),
         Effect.ensuring(
-          Deferred.succeed(deferred, resolved).pipe(
+          Effect.suspend(() => Deferred.succeed(deferred, resolved)).pipe(
             Effect.andThen(
               Effect.sync(() => {
                 inFlightSelection.delete(affinityKey);

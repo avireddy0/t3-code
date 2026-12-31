@@ -3,7 +3,9 @@ import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -61,6 +63,7 @@ const makeHarness = (opts: {
   readonly peerLoadPerCpu?: number | null;
   readonly peerCpuUsedPercent?: number;
   readonly extraLinks?: ReadonlyArray<Record<string, unknown>>;
+  readonly beforeRemoteCall?: Effect.Effect<void>;
 }) => {
   const calls: Array<{ readonly envId: EnvironmentId; readonly tool: string }> = [];
   const layer = RemoteDelegation.layer.pipe(
@@ -68,44 +71,52 @@ const makeHarness = (opts: {
       Layer.mock(PeerForwarding.PeerForwarding)({
         call: (_scope, tool, envId) => {
           calls.push({ envId, tool: tool.name });
-          if (tool.name === "t3_project_list") {
-            const projects = (opts.peerProjects ?? [{ canonicalKey: repoKey }]).map((p, i) => ({
-              id: ProjectId.make(`remote-${i}`),
-              title: `Repo ${i}`,
-              repositoryIdentity: { canonicalKey: p.canonicalKey },
-            }));
-            return Effect.succeed({ projects, nextCursor: null }) as never;
-          }
-          if (tool.name === "orchestrator_capabilities") {
-            return Effect.succeed({
-              providers: opts.peerProviders ?? [
-                {
-                  providerInstanceId: inheritedInstance,
-                  driverKind: "claudeAgent",
-                  canRunChildTask: true,
-                  models: [{ id: inheritedModel, label: "Claude Opus 5.6", options: [] }],
-                },
-              ],
-            }) as never;
-          }
-          return Effect.succeed({
-            environmentId: envId,
-            machine: {
-              pressure: {
-                memory: "none",
-                cpu: "none",
-                io: "none",
-                disk: opts.peerDiskPressure ?? "none",
-              },
-              cpuCount: 16,
-              cpuUsedPercent: opts.peerCpuUsedPercent ?? 5,
-              memoryAvailableGb: 56,
-              memoryTotalGb: 64,
-              diskFreeGb: 200,
-              ...(opts.peerLoadPerCpu === undefined ? {} : { loadPerCpu: opts.peerLoadPerCpu }),
-              activeThreadCount: 0,
-            },
-          }) as never;
+          const response =
+            tool.name === "t3_project_list"
+              ? {
+                  projects: (opts.peerProjects ?? [{ canonicalKey: repoKey }]).map((p, i) => ({
+                    id: ProjectId.make(`remote-${i}`),
+                    title: `Repo ${i}`,
+                    repositoryIdentity: { canonicalKey: p.canonicalKey },
+                  })),
+                  nextCursor: null,
+                }
+              : tool.name === "orchestrator_capabilities"
+                ? {
+                    providers: opts.peerProviders ?? [
+                      {
+                        providerInstanceId: inheritedInstance,
+                        driverKind: "claudeAgent",
+                        canRunChildTask: true,
+                        models: [{ id: inheritedModel, label: "Claude Opus 5.6", options: [] }],
+                      },
+                    ],
+                  }
+                : {
+                    environmentId: envId,
+                    machine: {
+                      pressure: {
+                        memory: "none",
+                        cpu: "none",
+                        io: "none",
+                        disk: opts.peerDiskPressure ?? "none",
+                      },
+                      cpuCount: 16,
+                      cpuUsedPercent: opts.peerCpuUsedPercent ?? 5,
+                      memoryAvailableGb: 56,
+                      memoryTotalGb: 64,
+                      diskFreeGb: 200,
+                      ...(opts.peerLoadPerCpu === undefined
+                        ? {}
+                        : { loadPerCpu: opts.peerLoadPerCpu }),
+                      activeThreadCount: 0,
+                    },
+                  };
+          return (
+            opts.beforeRemoteCall
+              ? opts.beforeRemoteCall.pipe(Effect.andThen(Effect.succeed(response)))
+              : Effect.succeed(response)
+          ) as never;
         },
       }),
     ),
@@ -265,7 +276,7 @@ describe("RemoteDelegation.selectEnvironment", () => {
     });
   });
 
-  it.effect("skips peers missing a runnable provider instance or effective model", () => {
+  it.effect("skips peers missing a runnable provider instance or matching launch pair", () => {
     const notRunnable = makeHarness({
       peerProviders: [
         {
@@ -288,6 +299,23 @@ describe("RemoteDelegation.selectEnvironment", () => {
       ],
       localIoPressure: "severe",
     });
+    const secondaryOnly = makeHarness({
+      peerProviders: [
+        {
+          providerInstanceId: inheritedInstance,
+          driverKind: "claudeAgent",
+          canRunChildTask: true,
+          models: [{ id: "other-model", label: "Other Model" }],
+        },
+        {
+          providerInstanceId: ProviderInstanceId.make("inst-claude-2"),
+          driverKind: "claudeAgent",
+          canRunChildTask: true,
+          models: [{ id: inheritedModel, label: "Claude Opus 5.6" }],
+        },
+      ],
+      localIoPressure: "severe",
+    });
     return Effect.gen(function* () {
       const a = yield* Effect.gen(function* () {
         const remote = yield* RemoteDelegation.RemoteDelegation;
@@ -297,10 +325,63 @@ describe("RemoteDelegation.selectEnvironment", () => {
         const remote = yield* RemoteDelegation.RemoteDelegation;
         return yield* remote.selectEnvironment(scope, undefined, baseContext());
       }).pipe(Effect.provide(wrongModel.layer));
+      // Driver-only request resolves to inheritedInstance first; reject if only secondary has model.
+      const c = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(
+          scope,
+          undefined,
+          baseContext({
+            requestedDriverKind: "claudeAgent" as never,
+            requestedModel: inheritedModel,
+          }),
+        );
+      }).pipe(Effect.provide(secondaryOnly.layer));
+      // Named non-inherited instance without requestedModel fails delegate() with target_required.
+      const d = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(
+          scope,
+          undefined,
+          baseContext({ requestedProviderInstanceId: ProviderInstanceId.make("inst-claude-2") }),
+        );
+      }).pipe(Effect.provide(secondaryOnly.layer));
       expect(a).toBeUndefined();
       expect(b).toBeUndefined();
+      expect(c).toBeUndefined();
+      expect(d).toBeUndefined();
     });
   });
+
+  it.effect("deduplicates concurrent selections sharing a clientRequestId", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        localIoPressure: "severe",
+        beforeRemoteCall: Deferred.await(gate),
+      });
+      const result = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        const firstFiber = yield* Effect.forkChild(
+          remote.selectEnvironment(scope, undefined, baseContext({ clientRequestId: "race-1" })),
+        );
+        const secondFiber = yield* Effect.forkChild(
+          remote.selectEnvironment(scope, undefined, baseContext({ clientRequestId: "race-1" })),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(gate, undefined);
+        const [first, second] = yield* Effect.all([
+          Fiber.join(firstFiber),
+          Fiber.join(secondFiber),
+        ]);
+        const projectListCalls = harness.calls.filter((c) => c.tool === "t3_project_list").length;
+        return { first, second, projectListCalls };
+      }).pipe(Effect.provide(harness.layer));
+      expect(result.first).toBe(cloud);
+      expect(result.second).toBe(cloud);
+      expect(result.projectListCalls).toBe(1);
+    }),
+  );
 
   it.effect(
     "excludes peers with severe disk pressure and preserves clientRequestId affinity",

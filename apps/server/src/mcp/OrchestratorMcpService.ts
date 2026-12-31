@@ -3078,6 +3078,7 @@ const make = Effect.gen(function* () {
           "target_required",
           "invalid_request",
           "capability_denied",
+          "thread_not_found",
           "runtime_mode_escalation_denied",
           "interaction_mode_escalation_denied",
         ]);
