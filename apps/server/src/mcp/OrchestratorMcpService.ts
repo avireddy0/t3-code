@@ -67,6 +67,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
+import { derive as deriveIds } from "@t3tools/provider-core/server/IdAllocator";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -2987,6 +2988,26 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
+      const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "delegate-task",
+      });
+      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      if (!isRetryOfAcceptedDelegation && input.clientRequestId !== undefined) {
+        const remoteCommandId = stableCommandId({
+          scope,
+          requestKey: key,
+          operation: "remote-delegate",
+        });
+        if (yield* threadManagement.hasReceipt(remoteCommandId)) {
+          const taskId = deriveIds.delegatedTaskNode({ commandId: remoteCommandId });
+          return yield* input.mode === "wait"
+            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+            : readTask(scope, taskId, false, true);
+        }
+      }
       const activeForegroundRun = ThreadManagementService.latestActiveRun(parent);
       const parentRun =
         activeForegroundRun ?? (yield* backgroundSubagentRun(scope, parent.thread.id));
@@ -3000,13 +3021,6 @@ const make = Effect.gen(function* () {
           "Delegated tasks require an active run owned by this MCP provider session.",
         );
       }
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({
-        scope,
-        requestKey: key,
-        operation: "delegate-task",
-      });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const cwd = yield* parentWorkspaceCwd(parent);
       const autoEnvironmentId =
         input.target?.environmentId === undefined &&
@@ -3033,7 +3047,8 @@ const make = Effect.gen(function* () {
                               ? opt.value.isRepo &&
                                 !opt.value.hasWorkingTreeChanges &&
                                 opt.value.isDefaultBranch &&
-                                opt.value.aheadCount === 0
+                                opt.value.aheadCount === 0 &&
+                                opt.value.behindCount === 0
                               : false,
                           ),
                           Effect.orElseSucceed(() => false),
@@ -3048,6 +3063,7 @@ const make = Effect.gen(function* () {
                       requestedProviderInstanceId: input.target?.providerInstanceId,
                       requestedModel: input.target?.model,
                       inheritedInstanceId: parent.thread.modelSelection.instanceId,
+                      inheritedModel: parent.thread.modelSelection.model,
                       weights: settings.delegationLoadBalancingWeights,
                     }),
                   ),
@@ -3056,11 +3072,28 @@ const make = Effect.gen(function* () {
             )
           : undefined;
       if (autoEnvironmentId !== undefined) {
-        const { taskId } = yield* remoteDelegation.delegate(scope, {
-          ...input,
-          ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId: autoEnvironmentId },
-        });
+        const preLaunchRefusals = new Set([
+          "provider_unavailable",
+          "model_unavailable",
+          "target_required",
+          "invalid_request",
+          "capability_denied",
+          "runtime_mode_escalation_denied",
+          "interaction_mode_escalation_denied",
+        ]);
+        const { taskId } = yield* remoteDelegation
+          .delegate(scope, {
+            ...input,
+            ...(title === undefined ? {} : { title }),
+            target: { ...input.target, environmentId: autoEnvironmentId },
+          })
+          .pipe(
+            Effect.tapError((error) =>
+              preLaunchRefusals.has(error.code)
+                ? remoteDelegation.clearAffinity(callerScope, input.clientRequestId)
+                : Effect.void,
+            ),
+          );
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);

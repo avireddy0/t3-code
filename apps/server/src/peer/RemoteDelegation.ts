@@ -26,6 +26,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -99,7 +100,8 @@ const RemoteEnvironmentReadTool = Tool.make("t3_environment_read", {
           memory: HostPressureLevel,
           cpu: HostPressureLevel,
           io: HostPressureLevel,
-          disk: HostPressureLevel,
+          /** Absent from older servers. */
+          disk: Schema.optionalKey(HostPressureLevel),
         }),
         cpuCount: Schema.Number,
         cpuUsedPercent: Schema.NullOr(Schema.Number),
@@ -126,6 +128,7 @@ export interface DelegateAutoSelectContext {
   readonly requestedProviderInstanceId?: ProviderInstanceId | undefined;
   readonly requestedModel?: string | undefined;
   readonly inheritedInstanceId: ProviderInstanceId;
+  readonly inheritedModel: string;
   readonly weights: Readonly<Record<string, number>>;
 }
 
@@ -136,7 +139,7 @@ const toHostResourcesSnapshot = (
           readonly memory: HostPressureLevel;
           readonly cpu: HostPressureLevel;
           readonly io: HostPressureLevel;
-          readonly disk: HostPressureLevel;
+          readonly disk?: HostPressureLevel | undefined;
         };
         readonly cpuCount: number;
         readonly cpuUsedPercent: number | null;
@@ -163,7 +166,7 @@ const toHostResourcesSnapshot = (
           memory: machine.pressure.memory,
           cpu: machine.pressure.cpu,
           io: machine.pressure.io,
-          disk: machine.pressure.disk,
+          ...(machine.pressure.disk === undefined ? {} : { disk: machine.pressure.disk }),
         },
         ...(machine.loadPerCpu === undefined ? {} : { loadPerCpu: machine.loadPerCpu }),
         ...(machine.activeThreadCount === undefined
@@ -189,15 +192,19 @@ export class RemoteDelegation extends Context.Service<
       },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
-     * Picks an optimal linked peer for `delegate_task` when `requestedEnvironmentId`
-     * is omitted and `delegationLoadBalancingEnabled` is on. Returns `undefined`
-     * to keep execution local.
+     * Picks a linked peer for `delegate_task` when load balancing is enabled, else `undefined`.
+     * A positive peer weight authorizes clean, synced default-branch work on that peer's checkout.
      */
     readonly selectEnvironment: (
       scope: McpInvocationContext.McpInvocationScope,
       requestedEnvironmentId?: EnvironmentId,
       context?: DelegateAutoSelectContext,
     ) => Effect.Effect<EnvironmentId | undefined>;
+    /** Clears an in-memory auto-routing affinity entry after a deterministic pre-launch refusal. */
+    readonly clearAffinity: (
+      scope: McpInvocationContext.McpInvocationScope,
+      clientRequestId: string | undefined,
+    ) => Effect.Effect<void>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
      * one of this thread's tasks that has its result: like a follow-up to a
@@ -265,6 +272,21 @@ const make = Effect.gen(function* () {
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const hostResourcesOpt = yield* Effect.serviceOption(HostResources.HostResources);
   const requestAffinity = new Map<string, EnvironmentId>();
+  const inFlightSelection = new Map<string, Deferred.Deferred<EnvironmentId>>();
+  const affinityKeyOf = (
+    scope: McpInvocationContext.McpInvocationScope,
+    clientRequestId: string | undefined,
+  ) =>
+    clientRequestId === undefined
+      ? undefined
+      : `${scope.requestNamespace}:${scope.thread?.threadId ?? ""}:${clientRequestId}`;
+  const getAffinity = (key: string): EnvironmentId | undefined => {
+    const value = requestAffinity.get(key);
+    if (value === undefined) return undefined;
+    requestAffinity.delete(key);
+    requestAffinity.set(key, value);
+    return value;
+  };
   const rememberAffinity = (key: string | undefined, environmentId: EnvironmentId) => {
     if (key === undefined) return;
     if (requestAffinity.has(key)) {
@@ -275,6 +297,11 @@ const make = Effect.gen(function* () {
     }
     requestAffinity.set(key, environmentId);
   };
+  const clearAffinity: RemoteDelegation["Service"]["clearAffinity"] = (scope, clientRequestId) =>
+    Effect.sync(() => {
+      const key = affinityKeyOf(scope, clientRequestId);
+      if (key !== undefined) requestAffinity.delete(key);
+    });
   const random = yield* SecureRandom.SecureRandom;
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
@@ -1231,63 +1258,68 @@ const make = Effect.gen(function* () {
     scope: McpInvocationContext.McpInvocationScope,
     environmentId: EnvironmentId,
     context: DelegateAutoSelectContext,
-  ) =>
-    forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {}).pipe(
-      Effect.map(({ providers }) => {
-        if (context.requestedProviderInstanceId !== undefined) {
-          const named = providers.find(
-            (provider) =>
-              provider.providerInstanceId === context.requestedProviderInstanceId &&
-              provider.canRunChildTask,
-          );
-          if (named === undefined) return false;
-          if (
-            context.requestedDriverKind !== undefined &&
-            named.driverKind !== context.requestedDriverKind
-          ) {
-            return false;
+  ) => {
+    const usesInheritedInstance =
+      (context.requestedProviderInstanceId === undefined &&
+        context.requestedDriverKind === undefined) ||
+      context.requestedProviderInstanceId === context.inheritedInstanceId;
+    const effectiveModel =
+      context.requestedModel ?? (usesInheritedInstance ? context.inheritedModel : undefined);
+    const matchesModel = (models: ReadonlyArray<{ readonly id: string }>) =>
+      effectiveModel === undefined || models.some((model) => model.id === effectiveModel);
+    return forwarding
+      .call(scope, RemoteCapabilitiesTool, environmentId, {
+        environmentId,
+        ...(effectiveModel === undefined ? {} : { search: effectiveModel }),
+      })
+      .pipe(
+        Effect.map(({ providers }) => {
+          if (context.requestedProviderInstanceId !== undefined) {
+            const named = providers.find(
+              (provider) =>
+                provider.providerInstanceId === context.requestedProviderInstanceId &&
+                provider.canRunChildTask,
+            );
+            if (named === undefined) return false;
+            if (
+              context.requestedDriverKind !== undefined &&
+              named.driverKind !== context.requestedDriverKind
+            ) {
+              return false;
+            }
+            return matchesModel(named.models);
           }
-          return (
-            context.requestedModel !== undefined ||
-            named.providerInstanceId === context.inheritedInstanceId
-          );
-        }
-        if (context.requestedDriverKind !== undefined) {
-          const candidates = providers.filter(
+          if (context.requestedDriverKind !== undefined) {
+            const candidates = providers.filter(
+              (provider) =>
+                provider.driverKind === context.requestedDriverKind && provider.canRunChildTask,
+            );
+            if (candidates.length === 0) return false;
+            if (context.requestedModel !== undefined) {
+              return candidates.some((provider) => matchesModel(provider.models));
+            }
+            return candidates.some(
+              (provider) =>
+                provider.providerInstanceId === context.inheritedInstanceId &&
+                provider.models.some((model) => model.id === context.inheritedModel),
+            );
+          }
+          return providers.some(
             (provider) =>
-              provider.driverKind === context.requestedDriverKind && provider.canRunChildTask,
+              provider.providerInstanceId === context.inheritedInstanceId &&
+              provider.canRunChildTask &&
+              matchesModel(provider.models),
           );
-          if (candidates.length === 0) return false;
-          return (
-            context.requestedModel !== undefined ||
-            candidates.some((p) => p.providerInstanceId === context.inheritedInstanceId)
-          );
-        }
-        return providers.some(
-          (provider) =>
-            provider.providerInstanceId === context.inheritedInstanceId && provider.canRunChildTask,
-        );
-      }),
-      Effect.orElseSucceed(() => false),
-    );
+        }),
+        Effect.orElseSucceed(() => false),
+      );
+  };
 
-  const selectEnvironment: RemoteDelegation["Service"]["selectEnvironment"] = Effect.fn(
-    "RemoteDelegation.selectEnvironment",
-  )(function* (scope, requestedEnvironmentId, context) {
-    if (requestedEnvironmentId !== undefined) return requestedEnvironmentId;
-    if (context === undefined) return undefined;
-    const affinityKey =
-      context.clientRequestId === undefined
-        ? undefined
-        : `${scope.requestNamespace}:${scope.thread?.threadId ?? ""}:${context.clientRequestId}`;
-    if (affinityKey !== undefined && requestAffinity.has(affinityKey)) {
-      const remembered = requestAffinity.get(affinityKey)!;
-      return remembered === hereId ? undefined : remembered;
-    }
-    if (!context.localCheckoutClean) {
-      rememberAffinity(affinityKey, hereId);
-      return undefined;
-    }
+  const selectEnvironmentCore = Effect.fn("RemoteDelegation.selectEnvironmentCore")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    context: DelegateAutoSelectContext,
+  ): Effect.fn.Return<EnvironmentId> {
+    if (!context.localCheckoutClean) return hereId;
     const hereProject = yield* projects.getById(context.parentProjectId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
@@ -1298,10 +1330,7 @@ const make = Effect.gen(function* () {
         : (yield* repositoryIdentities
             .resolve(hereProject.workspaceRoot)
             .pipe(Effect.orElseSucceed(() => null)))?.canonicalKey;
-    if (canonicalKey === undefined) {
-      rememberAffinity(affinityKey, hereId);
-      return undefined;
-    }
+    if (canonicalKey === undefined) return hereId;
     const allLinks = yield* links.list.pipe(Effect.orElseSucceed(() => []));
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const peerEnvironmentIds = allLinks
@@ -1314,11 +1343,8 @@ const make = Effect.gen(function* () {
           (context.weights[link.environmentId] ?? 0) > 0,
       )
       .map((link) => link.environmentId);
-    if (peerEnvironmentIds.length === 0) {
-      rememberAffinity(affinityKey, hereId);
-      return undefined;
-    }
-    const chosen = yield* selectDelegationEnvironment({
+    if (peerEnvironmentIds.length === 0) return hereId;
+    return yield* selectDelegationEnvironment({
       requestedEnvironmentId: undefined,
       localEnvironmentId: hereId,
       peerEnvironmentIds,
@@ -1347,7 +1373,9 @@ const make = Effect.gen(function* () {
                       io: pressure.io,
                       disk: pressure.disk,
                     },
-                    activeThreadCount: shellIndex.filter((entry) => entry.mayBeLive).length,
+                    activeThreadCount: shellIndex.filter(
+                      (entry) => entry.mayBeLive && entry.id !== scope.thread?.threadId,
+                    ).length,
                   })),
                 ),
             })
@@ -1376,13 +1404,54 @@ const make = Effect.gen(function* () {
               ),
             ),
     });
-    rememberAffinity(affinityKey, chosen);
+  });
+
+  const selectEnvironment: RemoteDelegation["Service"]["selectEnvironment"] = Effect.fn(
+    "RemoteDelegation.selectEnvironment",
+  )(function* (scope, requestedEnvironmentId, context) {
+    if (requestedEnvironmentId !== undefined) return requestedEnvironmentId;
+    if (context === undefined) return undefined;
+    const affinityKey = affinityKeyOf(scope, context.clientRequestId);
+    if (affinityKey !== undefined) {
+      const remembered = getAffinity(affinityKey);
+      if (remembered !== undefined) {
+        return remembered === hereId ? undefined : remembered;
+      }
+      const existing = inFlightSelection.get(affinityKey);
+      if (existing !== undefined) {
+        const awaited = yield* Deferred.await(existing);
+        return awaited === hereId ? undefined : awaited;
+      }
+      const deferred = yield* Deferred.make<EnvironmentId>();
+      inFlightSelection.set(affinityKey, deferred);
+      let resolved: EnvironmentId = hereId;
+      const chosen = yield* selectEnvironmentCore(scope, context).pipe(
+        Effect.tap((picked) =>
+          Effect.sync(() => {
+            resolved = picked;
+            rememberAffinity(affinityKey, picked);
+          }),
+        ),
+        Effect.ensuring(
+          Deferred.succeed(deferred, resolved).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                inFlightSelection.delete(affinityKey);
+              }),
+            ),
+          ),
+        ),
+      );
+      return chosen === hereId ? undefined : chosen;
+    }
+    const chosen = yield* selectEnvironmentCore(scope, context);
     return chosen === hereId ? undefined : chosen;
   });
 
   return RemoteDelegation.of({
     delegate,
     selectEnvironment,
+    clearAffinity,
     followUp,
     cancel,
     runStatus,

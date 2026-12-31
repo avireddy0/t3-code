@@ -1439,7 +1439,10 @@ export const ServerSettings = Schema.Struct({
   delegationLoadBalancingEnabled: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
-  /** Per-environment weight overrides for server-side `delegate_task` load balancing. */
+  /**
+   * Weight overrides for server-side `delegate_task` routing (peers default to `0`).
+   * A positive peer weight authorizes clean, synced default-branch work on that peer's checkout.
+   */
   delegationLoadBalancingWeights: LoadBalancingWeights.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),

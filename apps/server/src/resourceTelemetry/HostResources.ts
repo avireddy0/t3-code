@@ -510,7 +510,7 @@ const make = Effect.fn("makeHostResources")(function* () {
     const hasPressure = yield* Ref.get(pressureSampled);
     const currentLevels = yield* Ref.get(levels);
     const rawLoad = platform !== "win32" ? NodeOS.loadavg()[0] : undefined;
-    const hostCpuCount = Math.max(1, NodeOS.availableParallelism());
+    const hostCpuCount = Math.max(1, NodeOS.cpus().length);
     const loadPerCpu =
       rawLoad !== undefined && Number.isFinite(rawLoad) ? rawLoad / hostCpuCount : null;
     return {

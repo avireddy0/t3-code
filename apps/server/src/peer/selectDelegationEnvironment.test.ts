@@ -49,6 +49,7 @@ describe("selectDelegationEnvironment", () => {
         localEnvironmentId: local,
         peerEnvironmentIds: [peerA, peerB],
         enabled: false,
+        weights: { [local]: 50, [peerA]: 50, [peerB]: 50 },
         readResources: () => {
           probes++;
           return Effect.succeed(null);

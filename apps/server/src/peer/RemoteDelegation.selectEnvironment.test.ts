@@ -26,6 +26,7 @@ const expiredPeer = EnvironmentId.make("env-expired");
 const readOnlyPeer = EnvironmentId.make("env-readonly");
 const projectId = ProjectId.make("proj-1");
 const inheritedInstance = ProviderInstanceId.make("inst-claude");
+const inheritedModel = "claude-opus-5-6";
 const repoKey = "github.com/envision/test-repo";
 
 const scope = {
@@ -40,6 +41,7 @@ const baseContext = (
   parentProjectId: projectId,
   localCheckoutClean: true,
   inheritedInstanceId: inheritedInstance,
+  inheritedModel,
   weights: { [local]: 50, [cloud]: 100 },
   ...overrides,
 });
@@ -53,6 +55,7 @@ const makeHarness = (opts: {
     readonly providerInstanceId: string;
     readonly driverKind: string;
     readonly canRunChildTask: boolean;
+    readonly models?: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   }>;
   readonly peerDiskPressure?: "none" | "elevated" | "severe";
   readonly peerLoadPerCpu?: number | null;
@@ -80,6 +83,7 @@ const makeHarness = (opts: {
                   providerInstanceId: inheritedInstance,
                   driverKind: "claudeAgent",
                   canRunChildTask: true,
+                  models: [{ id: inheritedModel, label: "Claude Opus 5.6", options: [] }],
                 },
               ],
             }) as never;
@@ -261,22 +265,41 @@ describe("RemoteDelegation.selectEnvironment", () => {
     });
   });
 
-  it.effect("skips peers missing a runnable provider instance", () => {
-    const { layer } = makeHarness({
+  it.effect("skips peers missing a runnable provider instance or effective model", () => {
+    const notRunnable = makeHarness({
       peerProviders: [
         {
           providerInstanceId: inheritedInstance,
           driverKind: "claudeAgent",
           canRunChildTask: false,
+          models: [{ id: inheritedModel, label: "Claude Opus 5.6" }],
+        },
+      ],
+      localIoPressure: "severe",
+    });
+    const wrongModel = makeHarness({
+      peerProviders: [
+        {
+          providerInstanceId: inheritedInstance,
+          driverKind: "claudeAgent",
+          canRunChildTask: true,
+          models: [{ id: "other-model", label: "Other Model" }],
         },
       ],
       localIoPressure: "severe",
     });
     return Effect.gen(function* () {
-      const remote = yield* RemoteDelegation.RemoteDelegation;
-      const picked = yield* remote.selectEnvironment(scope, undefined, baseContext());
-      expect(picked).toBeUndefined();
-    }).pipe(Effect.provide(layer));
+      const a = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(scope, undefined, baseContext());
+      }).pipe(Effect.provide(notRunnable.layer));
+      const b = yield* Effect.gen(function* () {
+        const remote = yield* RemoteDelegation.RemoteDelegation;
+        return yield* remote.selectEnvironment(scope, undefined, baseContext());
+      }).pipe(Effect.provide(wrongModel.layer));
+      expect(a).toBeUndefined();
+      expect(b).toBeUndefined();
+    });
   });
 
   it.effect(
