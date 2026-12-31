@@ -263,6 +263,52 @@ describe("HostResources.layer", () => {
       ),
     ),
   );
+
+  it.effect("does not count Linux iowait as idle CPU time in /proc/stat", () =>
+    Effect.gen(function* () {
+      setup();
+      const snapshot = yield* read;
+
+      assert.strictEqual(snapshot.cpuCount, 1);
+      // 20 ms idle + 80 ms iowait => 80% non-idle (iowait is stalled, not idle).
+      assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.8, 1e-9);
+    }).pipe(
+      Effect.provide(
+        linuxHost({
+          ...unlimitedCgroup,
+          "/proc/self/status": ["Name:\tnode\nCpus_allowed_list:\t0\n"],
+          // user nice system idle iowait irq softirq steal
+          "/proc/stat": ["cpu0 0 0 0 0 0 0 0 0\n", "cpu0 0 0 0 20 80 0 0 0\n"],
+        }),
+      ),
+    ),
+  );
+
+  it.effect("includes latest pressure levels and loadPerCpu in host resource snapshots", () =>
+    Effect.gen(function* () {
+      setup(0.25);
+      host.load = 10;
+      const hostResources = yield* HostResources.HostResources;
+      yield* hostResources.readPressure;
+      const snapshot = yield* read;
+
+      expect(snapshot.pressure).toEqual({
+        cpu: "severe",
+        io: "elevated",
+        memory: "none",
+      });
+      assert.closeTo(snapshot.loadPerCpu ?? Number.NaN, 10 / 8, 1e-9);
+    }).pipe(
+      Effect.provide(
+        linuxHost({
+          ...unlimitedCgroup,
+          "/proc/pressure/memory": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
+          "/proc/pressure/cpu": ["some avg10=90.00 avg60=75.00\nfull avg10=0.00 avg60=0.00\n"],
+          "/proc/pressure/io": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=15.00\n"],
+        }),
+      ),
+    ),
+  );
 });
 
 const quiet: HostResources.PressureSample = {

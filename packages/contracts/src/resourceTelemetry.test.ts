@@ -1,9 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
 
 import { ThreadId } from "./baseSchemas.ts";
 import {
   CALM_HOST_PRESSURE,
   type HostPressure,
+  HostResourcesSnapshot,
   hostPressureCulprit,
   hostPressureRanking,
 } from "./resourceTelemetry.ts";
@@ -34,5 +36,31 @@ describe("hostPressureRanking", () => {
     expect(hostPressureRanking(loaded({ memory: "severe", cpu: "elevated" }))).toBe("memory");
     expect(hostPressureRanking(loaded({ memory: "severe", cpu: "severe" }))).toBe("memory");
     expect(hostPressureRanking(loaded({ cpu: "elevated" }))).toBe("cpu");
+  });
+});
+
+describe("HostResourcesSnapshot", () => {
+  const decode = Schema.decodeUnknownSync(HostResourcesSnapshot);
+  const legacy = {
+    sampledAt: 100_000,
+    cpuUtilization: 0.25,
+    cpuCount: 8,
+    availableMemoryBytes: 8_000,
+    totalMemoryBytes: 16_000,
+  };
+
+  it("decodes legacy snapshots without optional telemetry fields", () => {
+    expect(decode(legacy)).toEqual(legacy);
+  });
+
+  it("decodes snapshots with pressure, loadPerCpu, and activeThreadCount", () => {
+    const extended = {
+      ...legacy,
+      pressure: { cpu: "none", io: "elevated", memory: "severe" },
+      loadPerCpu: 1.5,
+      activeThreadCount: 3,
+    };
+    expect(decode(extended)).toEqual(extended);
+    expect(decode({ ...legacy, loadPerCpu: null })).toEqual({ ...legacy, loadPerCpu: null });
   });
 });

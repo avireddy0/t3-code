@@ -55,9 +55,10 @@ function pinnedCpu(stat: string, allowed: ReadonlySet<number>) {
     const counters = (fields ?? "").trim().split(/\s+/).map(Number);
     const at = (index: number) => counters[index] ?? 0;
     // user nice system idle iowait irq softirq steal
-    const idle = at(3) + at(4);
+    // iowait is stalled time waiting on I/O, not idle capacity.
+    const idle = at(3);
     cpu.idle += idle;
-    cpu.total += idle + at(0) + at(1) + at(2) + at(5) + at(6) + at(7);
+    cpu.total += at(0) + at(1) + at(2) + at(3) + at(4) + at(5) + at(6) + at(7);
     cpu.count++;
   }
   return cpu.count > 0 ? cpu : null;
@@ -504,6 +505,10 @@ const make = Effect.fn("makeHostResources")(function* () {
       );
     }
     const disk = yield* diskSpace;
+    const currentLevels = yield* Ref.get(levels);
+    const rawLoad = platform !== "win32" ? NodeOS.loadavg()[0] : undefined;
+    const loadPerCpu =
+      rawLoad !== undefined && Number.isFinite(rawLoad) ? rawLoad / Math.max(1, cpuCount) : null;
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -512,6 +517,12 @@ const make = Effect.fn("makeHostResources")(function* () {
       totalMemoryBytes,
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
+      pressure: {
+        cpu: currentLevels.cpu,
+        io: currentLevels.io,
+        memory: currentLevels.memory,
+      },
+      loadPerCpu,
     };
   });
 
